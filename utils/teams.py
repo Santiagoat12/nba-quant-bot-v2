@@ -1,7 +1,12 @@
 import re
 import unicodedata
+import logging
 from datetime import datetime, timezone
 from typing import Optional, Tuple
+from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
+NBA_TZ = ZoneInfo("America/New_York")
 
 NBA_TEAMS = {
     "atlanta hawks": "ATL",
@@ -120,11 +125,10 @@ def team_to_abbr(name: str) -> str:
 
 
 def normalize_date(date_str: Optional[str]) -> str:
-    """Normaliza fechas de eventos a ``YYYY-MM-DD``.
+    """Normaliza fechas de eventos a ``YYYY-MM-DD`` en hora ET.
 
     Acepta ISO-8601, ``YYYYMMDD``, epoch (s/ms) o vacio. Si no se puede
-    interpretar, usa la fecha UTC actual para que el match key nunca quede
-    sin fecha.
+    interpretar, avisa en log y usa la fecha ET actual.
     """
     if date_str:
         raw = str(date_str).strip()
@@ -135,21 +139,26 @@ def normalize_date(date_str: Optional[str]) -> str:
             if value > 10_000_000_000:
                 value /= 1000.0
             try:
-                return datetime.fromtimestamp(value, tz=timezone.utc).strftime("%Y-%m-%d")
+                dt = datetime.fromtimestamp(value, tz=timezone.utc).astimezone(NBA_TZ)
+                return dt.date().isoformat()
             except (OverflowError, OSError, ValueError):
                 pass
         iso = raw.replace("Z", "+00:00")
         try:
-            return datetime.fromisoformat(iso).date().isoformat()
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=NBA_TZ)
+            return dt.astimezone(NBA_TZ).date().isoformat()
         except ValueError:
             pass
-        # Formatos ESPN / Kambi con espacio.
         for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%m/%d/%Y"):
             try:
-                return datetime.strptime(raw[:19], fmt).date().isoformat()
+                dt = datetime.strptime(raw[:19], fmt).replace(tzinfo=NBA_TZ)
+                return dt.date().isoformat()
             except ValueError:
                 continue
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        logger.warning("[teams] fecha no interpretable %r; uso fecha ET actual", date_str)
+    return datetime.now(NBA_TZ).date().isoformat()
 
 
 def make_match_key(team_a: str, team_b: str, date_str: Optional[str] = None) -> str:

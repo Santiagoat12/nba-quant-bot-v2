@@ -34,12 +34,14 @@ def fetch_odds_api_contrast(colombia_markets: List[Dict[str, Any]]) -> Dict[str,
     }
     try:
         r = requests.get(url, params=params, timeout=15)
-        remaining = r.headers.get("x-requests-remaining", "?")
         if not r.ok:
-            return {"ok": False, "error": f"The Odds API status {r.status_code}: {r.text[:120]}", "comparisons": []}
+            return {"ok": False, "error": "odds_api_http_error", "status": r.status_code, "comparisons": []}
+        remaining = r.headers.get("x-requests-remaining", "?")
         events = r.json()
+    except requests.RequestException as exc:
+        return {"ok": False, "error": type(exc).__name__, "comparisons": []}
     except Exception as exc:
-        return {"ok": False, "error": f"Error conectando con The Odds API: {exc}", "comparisons": []}
+        return {"ok": False, "error": type(exc).__name__, "comparisons": []}
 
     # Indexar mejores cuotas de Colombia por (match_key, market, selection, line)
     co_best: Dict[Tuple[str, str, str, Optional[float]], Dict[str, Any]] = {}

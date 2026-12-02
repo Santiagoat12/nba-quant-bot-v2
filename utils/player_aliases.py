@@ -361,17 +361,6 @@ def _score(name: str, candidate: str) -> float:
         return 1.0
 
     ratio = SequenceMatcher(None, a, b).ratio()
-    # Apellido unico: "Morant" vs "Ja Morant". Solo lo usamos como refuerzo;
-    # la ambiguedad se resuelve despues comparando el segundo candidato.
-    a_tokens = set(a.split())
-    b_tokens = set(b.split())
-    if a_tokens and b_tokens and (a_tokens <= b_tokens or b_tokens <= a_tokens):
-        ratio = max(ratio, 0.93)
-    # Inicial + apellido: "j morant" vs "ja morant".
-    if len(a_tokens) >= 1 and len(b_tokens) >= 1:
-        a_last, b_last = list(a_tokens)[-1], list(b_tokens)[-1]
-        if a_last == b_last and a[0] == b[0]:
-            ratio = max(ratio, 0.94)
     return ratio
 
 

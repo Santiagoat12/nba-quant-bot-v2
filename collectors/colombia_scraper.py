@@ -45,6 +45,7 @@ KAMBI_PROP_LABELS = {
     "rebounds by the player - including overtime": "player_rebounds",
     "assists by the player - including overtime": "player_assists",
     "3-point field goals made by the player - including overtime": "player_threes",
+    "three-point field goals made by the player - including overtime": "player_threes",
     "points, rebounds & assists by the player - including overtime": "player_pra",
     "points & rebounds by the player - including overtime": "player_pr",
     "points & assists by the player - including overtime": "player_pa",
@@ -53,38 +54,22 @@ KAMBI_PROP_LABELS = {
 
 # Kambi cambio el formato de player props: ahora el umbral viene en el
 # criterion ("10+ Points Scored By The Player...") y los outcomes son
-# Yes/No (OT_YES/OT_NO) en vez de Over/Under. Estos patrones cubren ambos
-# formatos y se evalúan de combinados a simples para no confundir PRA con P.
-KAMBI_PROP_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"points?,?\s*rebounds?\s*(?:&|and|\+)\s*assists?\s+by\s+the\s+player"), "player_pra"),
-    (re.compile(r"points?\s*(?:&|and|\+)\s*rebounds?\s+by\s+the\s+player"), "player_pr"),
-    (re.compile(r"points?\s*(?:&|and|\+)\s*assists?\s+by\s+the\s+player"), "player_pa"),
-    (re.compile(r"rebounds?\s*(?:&|and|\+)\s*assists?\s+by\s+the\s+player"), "player_ra"),
-    (re.compile(r"three[- ]point field goals? made by the player"), "player_threes"),
-    (re.compile(r"points? scored by the player"), "player_points"),
-    (re.compile(r"rebounds? by the player"), "player_rebounds"),
-    (re.compile(r"assists? by the player"), "player_assists"),
-)
-
-KAMBI_THRESHOLD_RE = re.compile(r"^\s*(\d+)\s*\+\s*")
+# Yes/No (OT_YES/OT_NO) en vez de Over/Under.
+KAMBI_THRESHOLD_RE = re.compile(r"^\s*(?:(\d+)|N)\s*\+\s*", re.IGNORECASE)
 
 
 def kambi_prop_stat(label: str) -> Optional[str]:
-    """Mapea el criterion actual o historico de Kambi a stat_key."""
+    """Mapea el criterion EXACTO de Kambi, quitando solo el prefijo N+."""
     low = (label or "").strip().lower()
     if not low:
         return None
-    if low in KAMBI_PROP_LABELS:
-        return KAMBI_PROP_LABELS[low]
-    for pattern, stat_key in KAMBI_PROP_PATTERNS:
-        if pattern.search(low):
-            return stat_key
-    return None
+    low = KAMBI_THRESHOLD_RE.sub("", low, count=1).strip()
+    return KAMBI_PROP_LABELS.get(low)
 
 
 def _kambi_threshold(label: str) -> Optional[int]:
     match = KAMBI_THRESHOLD_RE.match(label or "")
-    return int(match.group(1)) if match else None
+    return int(match.group(1)) if match and match.group(1) else None
 
 STAKE_BASE = "https://stake.com.co"
 STAKE_JSON_CANDIDATES = (
@@ -98,6 +83,22 @@ BETANO_AGENDA_CANDIDATES = (
     "https://www.betano.co/api/sports/BASK/hot/trending/leagues/441g/events?req=la,s,stnf,c,mb",
 )
 
+BETANO_ML_TYPES = {"H2H", "BASKH2H", "ML", "H2HT"}
+BETANO_ML_NAMES = {"ganador", "ganador (incl. prórroga)", "moneyline", "winner"}
+BETANO_TOTAL_TYPES = {"OVER", "BASKOU", "POINTS", "FTPO", "TOTAL"}
+BETANO_TOTAL_NAMES = {
+    "total",
+    "total puntos",
+    "total (incl. prórroga)",
+    "total puntos (incl. prórroga)",
+    "total 1ª parte",
+    "total primera mitad",
+    "total equipo",
+    "total equipo local",
+    "total equipo visitante",
+}
+DRAW_SELECTIONS = {"x", "empate", "draw", "tie"}
+
 
 def _safe_float(val: Any, default: Optional[float] = None) -> Optional[float]:
     try:
@@ -108,6 +109,47 @@ def _safe_float(val: Any, default: Optional[float] = None) -> Optional[float]:
 
 def _event_date(value: Any) -> str:
     return normalize_date(str(value) if value else None)
+
+
+def _iso_start(value: Any) -> str:
+    """Normaliza epoch ms/segundos o ISO a ISO-8601 UTC."""
+    if value is None or value == "":
+        return ""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        ts = float(value)
+        if ts > 10_000_000_000:
+            ts /= 1000.0
+        try:
+            return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            return ""
+    text = str(value).strip()
+    if re.fullmatch(r"\d{10,13}", text):
+        return _iso_start(float(text))
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def _signed_line(text: str, fallback: Any = None) -> Optional[float]:
+    """Extrae SOLO un numero con signo al final (evita '76ers' -> 76)."""
+    match = re.search(r"([+-]\d+(?:\.\d+)?)\s*\)?\s*$", text or "")
+    if not match:
+        return _safe_float(fallback)
+    line = _safe_float(match.group(1))
+    return line
+
+
+def _merge_event(events: Dict[str, Dict[str, Any]], mkey: str, info: Dict[str, Any]) -> None:
+    current = events.get(mkey)
+    if current is None:
+        events[mkey] = info
+    elif not _iso_start(current.get("start_time")) and _iso_start(info.get("start_time")):
+        events[mkey] = info
 
 
 def _now_iso() -> str:
@@ -132,7 +174,13 @@ def _parse_ts(value: Any) -> Optional[float]:
         return None
 
 
-def _is_fresh(*timestamps: Any, max_age: int = config.KAMBI_FRESHNESS_SECONDS) -> bool:
+def _is_fresh(*timestamps: Any, max_age: Optional[int] = None) -> bool:
+    if max_age is None:
+        max_age = config.KAMBI_FRESHNESS_SECONDS
+    if max_age <= 0:
+        # Desactivado por defecto: los timestamps de Kambi son de cuota, no
+        # del scrape, y descartaban props validos.
+        return True
     now = time.time()
     found = False
     for ts in timestamps:
@@ -440,7 +488,7 @@ def _parse_kambi_betoffer(
     eng_low = eng.lower()
     outcomes = bo.get("outcomes", []) or []
     captured_at = captured_at or _now_iso()
-    offer_ts = bo.get("updatedAt") or bo.get("timestamp")
+    offer_ts = bo.get("changedDate") or bo.get("updatedAt") or bo.get("timestamp")
     event_name = ev_info.get("match_name", mkey)
     _bump(diag, "betoffers", mkey, event_name)
     if not outcomes:
@@ -448,7 +496,7 @@ def _parse_kambi_betoffer(
         return
 
     def _fresh(o: Dict[str, Any]) -> bool:
-        return _is_fresh(o.get("timestamp"), o.get("updatedAt"), offer_ts)
+        return _is_fresh(o.get("changedDate"), o.get("timestamp"), o.get("updatedAt"), offer_ts)
 
     # Mercados de partido: se conservan para book_counts, dashboard y
     # evaluacion de game markets.
@@ -527,7 +575,8 @@ def _parse_kambi_betoffer(
 
     stat_key = kambi_prop_stat(eng_low)
     if not stat_key:
-        # No es player prop (moneyline, spread, total, etc.).
+        if "by the player" in eng_low:
+            _drop(diag, "unmapped_label", mkey, event_name)
         return
 
     _bump(diag, "prop_betoffers", mkey, event_name)
@@ -539,7 +588,7 @@ def _parse_kambi_betoffer(
         if o.get("status") != "OPEN":
             _drop(diag, "status_not_open", mkey, event_name)
             continue
-        if not _is_fresh(o.get("timestamp"), o.get("updatedAt"), offer_ts):
+        if not _is_fresh(o.get("changedDate"), o.get("timestamp"), o.get("updatedAt"), offer_ts):
             _drop(diag, "not_fresh", mkey, event_name)
             continue
         player = (o.get("participant") or "").strip()
@@ -610,13 +659,16 @@ def _parse_kambi_betoffer(
 # ---------------------------------------------------------------------------
 # Stake CO
 # ---------------------------------------------------------------------------
-def _normalize_stake_probability(raw_prob: Any, odds: float) -> float:
-    """Normaliza probabilidad SIEMPRE desde la cuota (no se usa cruda)."""
+def _implied_stake_probability(raw_prob: Any, odds: float) -> float:
+    """Probabilidad implicita de Stake (incluye margen).
+
+    No es una probabilidad no-vig: se obtiene SIEMPRE de ``1/cuota``. El
+    campo ``provider_prob`` del scraper conserva este valor implicito; el
+    consenso sin margen se calcula luego entre casas.
+    """
     if odds <= 1.0:
         return 0.0
     implied = 1.0 / odds
-    # ``raw_prob`` se conserva solo para debugging; si viene en 0-100 lo
-    # dividimos, pero nunca reemplaza la implicita de la cuota.
     value = _safe_float(raw_prob)
     if value is not None:
         if value > 1.0:
@@ -624,6 +676,10 @@ def _normalize_stake_probability(raw_prob: Any, odds: float) -> float:
         if not 0.0 < value < 1.0:
             value = implied
     return max(0.001, min(0.999, implied))
+
+
+# Nombre historico conservado para no romper imports/tests.
+_normalize_stake_probability = _implied_stake_probability
 
 
 def _parse_stake_blob(blob: str, ev_info: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -646,7 +702,7 @@ def _parse_stake_blob(blob: str, ev_info: Dict[str, Any]) -> List[Dict[str, Any]
             odds = _safe_float(outcome.get("odds"))
             if not odds or odds <= 1.01:
                 continue
-            prob = _normalize_stake_probability(outcome.get("probabilities"), odds)
+            prob = _implied_stake_probability(outcome.get("probabilities"), odds)
             oname = (outcome.get("name") or "").strip()
             base = {
                 "match_key": ev_info["match_key"],
@@ -664,12 +720,10 @@ def _parse_stake_blob(blob: str, ev_info: Dict[str, Any]) -> List[Dict[str, Any]
                 if abbr:
                     markets.append({**base, "market": "moneyline", "selection": abbr, "line": None})
             elif mkt_low == "handicap (incl. overtime)":
-                hm = re.search(r"(.+?)\s*\(([+-]?\d+(?:\.\d+)?)\)", oname)
-                if hm:
-                    abbr = team_to_abbr(hm.group(1))
-                    line = _safe_float(hm.group(2))
-                    if abbr and line is not None:
-                        markets.append({**base, "market": "spread", "selection": abbr, "line": line})
+                line = _signed_line(oname)
+                abbr = team_to_abbr(re.sub(r"\s*\(?[+-]\d+(?:\.\d+)?\)?\s*$", "", oname))
+                if abbr and line is not None and abs(line) <= 40:
+                    markets.append({**base, "market": "spread", "selection": abbr, "line": line})
             elif mkt_low == "total (incl. overtime)":
                 tm = re.search(r"^(Over|Under)\s+(\d+(?:\.\d+)?)$", oname, re.I)
                 if tm:
@@ -727,7 +781,13 @@ def _try_stake_json() -> Dict[str, Any]:
     """Busca endpoints JSON internos; si no hay, retorna vacio y cae a HTML."""
     for url in STAKE_JSON_CANDIDATES:
         try:
-            payload = http_get_json(url, headers={"Referer": f"{STAKE_BASE}/"}, timeout=15, retries=1).data
+            payload = http_get_json(
+                url,
+                headers={"Referer": f"{STAKE_BASE}/"},
+                timeout=15,
+                retries=1,
+                expected_status={404, 403},
+            ).data
         except ScraperError as exc:
             logger.info("[Stake] endpoint JSON %s no usable (status=%s len=%s)", url, exc.status_code, exc.body_len)
             continue
@@ -795,9 +855,9 @@ def fetch_stake_co(max_events: int = 12) -> Dict[str, Any]:
             r'"(?:startTime|start_time|commenceTime|startDate)"\s*:\s*"([^"]+)"', blob
         )
         if start_match:
-            ev_info["start_time"] = start_match.group(1)
+            ev_info["start_time"] = _iso_start(start_match.group(1))
             ev_info["match_key"] = make_match_key(
-                ev_info["home_abbr"], ev_info["away_abbr"], _event_date(start_match.group(1))
+                ev_info["home_abbr"], ev_info["away_abbr"], _event_date(ev_info["start_time"])
             )
         return ev_info, _parse_stake_blob(blob, ev_info)
 
@@ -853,7 +913,7 @@ def _parse_betano_events(events: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], 
         away_abbr = team_to_abbr(away_raw)
         if not home_abbr or not away_abbr or home_abbr == away_abbr:
             continue
-        start = ev.get("startTime") or ev.get("start") or ""
+        start = _iso_start(ev.get("startTime") or ev.get("start") or "")
         mkey = make_match_key(home_abbr, away_abbr, _event_date(start))
         is_live = bool(ev.get("liveNow")) or "/live/" in (ev.get("url") or "")
         events_meta[mkey] = {
@@ -863,21 +923,23 @@ def _parse_betano_events(events: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], 
             "away_team": away_raw,
             "home_abbr": home_abbr,
             "away_abbr": away_abbr,
-            "start_time": str(start),
+            "start_time": start,
             "is_live": is_live,
             "bookmaker": "Betano",
         }
         for mkt in _betano_market_list(ev):
             mtype = (mkt.get("type") or "").upper()
-            mname = (mkt.get("name") or "").lower()
+            mname = re.sub(r"\s+", " ", (mkt.get("name") or "").strip().lower())
             handicap = _safe_float(mkt.get("handicap"))
             for sel in mkt.get("selections", []) or []:
                 price = _safe_float(sel.get("price"))
                 sname = (sel.get("name") or "").strip()
                 if not price or price <= 1.01:
                     continue
+                if sname.lower() in DRAW_SELECTIONS:
+                    continue
                 captured_at = _now_iso()
-                if mtype in ("H2H", "BASKH2H", "ML", "H2HT") or "ganador" in mname:
+                if mtype in BETANO_ML_TYPES or mname in BETANO_ML_NAMES:
                     abbr = team_to_abbr(sname) or (home_abbr if sname == "1" else (away_abbr if sname == "2" else ""))
                     if abbr:
                         markets.append(
@@ -897,15 +959,14 @@ def _parse_betano_events(events: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], 
                             }
                         )
                 elif "hándicap" in mname or "handicap" in mname or mtype in ("HACP", "BASKHACP", "FHOT"):
-                    hm = re.search(r"([+-]?\d+(?:\.\d+)?)", sname)
-                    line = _safe_float(hm.group(1)) if hm else handicap
-                    abbr = team_to_abbr(sname)
+                    line = _signed_line(sname, handicap)
+                    abbr = team_to_abbr(re.sub(r"\s*\(?[+-]\d+(?:\.\d+)?\)?\s*$", "", sname))
                     if not abbr:
                         if sname.startswith("1"):
                             abbr = home_abbr
                         elif sname.startswith("2"):
                             abbr = away_abbr
-                    if abbr and line is not None:
+                    if abbr and line is not None and abs(line) <= 40:
                         markets.append(
                             {
                                 "match_key": mkey,
@@ -922,7 +983,7 @@ def _parse_betano_events(events: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], 
                                 "captured_at": captured_at,
                             }
                         )
-                elif "total" in mname or mtype in ("OVER", "BASKOU", "POINTS", "FTPO"):
+                elif mtype in BETANO_TOTAL_TYPES or mname in BETANO_TOTAL_NAMES:
                     side = "Over" if ("más" in sname.lower() or "over" in sname.lower()) else (
                         "Under" if ("menos" in sname.lower() or "under" in sname.lower()) else ""
                     )
@@ -957,6 +1018,7 @@ def fetch_betano_co() -> Dict[str, Any]:
                 headers={"Referer": "https://www.betano.co/sport/baloncesto/"},
                 timeout=15,
                 retries=2,
+                expected_status={404, 403},
             )
         except ScraperError as exc:
             last_error = f"status={exc.status_code} len={exc.body_len}"
@@ -985,7 +1047,7 @@ def fetch_betano_co() -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Orquestacion / closing lines
 # ---------------------------------------------------------------------------
-def fetch_all_colombia(include_props: bool = True) -> Dict[str, Any]:
+def fetch_all_colombia(include_props: bool = True, match_keys: Optional[set[str]] = None) -> Dict[str, Any]:
     all_events: Dict[str, Dict[str, Any]] = {}
     all_markets: List[Dict[str, Any]] = []
     all_props: List[Dict[str, Any]] = []
@@ -1008,7 +1070,7 @@ def fetch_all_colombia(include_props: bool = True) -> Dict[str, Any]:
             try:
                 res = fut.result()
                 for mk, ev in res.get("events", {}).items():
-                    all_events.setdefault(mk, ev)
+                    _merge_event(all_events, mk, ev)
                 ms = res.get("markets", []) or []
                 ps = res.get("props", []) or []
                 all_markets.extend(ms)
@@ -1025,10 +1087,17 @@ def fetch_all_colombia(include_props: bool = True) -> Dict[str, Any]:
                 book_counts[name] = 0
                 errors[name] = str(exc)
 
+    for item in all_markets:
+        if not item.get("start_time"):
+            item["start_time"] = (all_events.get(item.get("match_key"), {}) or {}).get("start_time", "")
+    for item in all_props:
+        if not item.get("start_time"):
+            item["start_time"] = (all_events.get(item.get("match_key"), {}) or {}).get("start_time", "")
+
     return {
-        "events": all_events,
-        "markets": all_markets,
-        "props": all_props,
+        "events": all_events if not match_keys else {k: v for k, v in all_events.items() if k in match_keys},
+        "markets": all_markets if not match_keys else [x for x in all_markets if x.get("match_key") in match_keys],
+        "props": all_props if not match_keys else [x for x in all_props if x.get("match_key") in match_keys],
         "book_counts": book_counts,
         "errors": errors,
         "scraper_stats": scraper_stats,

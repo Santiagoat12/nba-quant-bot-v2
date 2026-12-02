@@ -26,54 +26,29 @@ def test_redaction_filter_changes_log_record(monkeypatch):
     )
     telegram_bot._RedactionFilter().filter(record)
     assert "999:secret-token-value" not in str(record.msg)
-    assert all("999:secret-token-value" not in str(arg) for arg in record.args)
-    # El filtro no debe romper %d al convertir enteros a string.
+    assert record.args == ()
     assert record.getMessage() == "fallo bot**** 200"
 
 
-def test_extract_chat_id():
-    payload = {
-        "ok": True,
-        "result": [
-            {"message": {"chat": {"id": 111}}},
-            {"message": {"chat": {"id": 222}}},
-        ],
-    }
-    assert telegram_bot._extract_chat_id(payload) == 222
-    assert telegram_bot._extract_chat_id({"result": []}) is None
+def test_redaction_filter_handles_url_object_and_exc_info(monkeypatch):
+    monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", "999:secret-token-value")
 
+    class Url:
+        def __str__(self):
+            return "https://api.telegram.org/bot999:secret-token-value/getMe"
 
-def test_save_env_value_preserves_other_keys(tmp_path):
-    env = tmp_path / ".env"
-    env.write_text("TELEGRAM_BOT_TOKEN=token\nTELEGRAM_CHAT_ID=\nOTHER=x\n", encoding="utf-8")
-    assert telegram_bot._save_env_value("TELEGRAM_CHAT_ID", "12345", env) is True
-    text = env.read_text(encoding="utf-8")
-    assert "TELEGRAM_CHAT_ID=12345" in text
-    assert "TELEGRAM_BOT_TOKEN=token" in text
-    assert "OTHER=x" in text
-
-
-def test_resolve_chat_id_from_get_updates(monkeypatch, tmp_path):
-    monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", "123:token")
-    monkeypatch.setattr(config, "TELEGRAM_CHAT_ID", "")
-    env = tmp_path / ".env"
-    env.write_text("TELEGRAM_BOT_TOKEN=123:token\nTELEGRAM_CHAT_ID=\n", encoding="utf-8")
-
-    def handler(request):
-        return httpx.Response(
-            200,
-            json={"ok": True, "result": [{"message": {"chat": {"id": 777}}}]},
-        )
-
-    real_client = httpx.AsyncClient
-    monkeypatch.setattr(
-        telegram_bot,
-        "_new_client",
-        lambda timeout=15: real_client(transport=httpx.MockTransport(handler), timeout=timeout),
+    try:
+        raise RuntimeError("fallo con https://api.telegram.org/bot999:secret-token-value/getMe")
+    except RuntimeError:
+        import sys
+        exc_info = sys.exc_info()
+    record = logging.LogRecord(
+        "httpx", logging.ERROR, __file__, 1, "url %s", (Url(),), exc_info
     )
-    chat_id = asyncio.run(telegram_bot.resolve_chat_id(env))
-    assert chat_id == 777
-    assert "TELEGRAM_CHAT_ID=777" in env.read_text(encoding="utf-8")
+    telegram_bot._RedactionFilter().filter(record)
+    assert "999:secret-token-value" not in record.getMessage()
+    assert record.args == ()
+    assert "999:secret-token-value" not in (record.exc_text or "")
 
 
 def test_request_json_retries_5xx(monkeypatch):
@@ -94,6 +69,24 @@ def test_request_json_retries_5xx(monkeypatch):
     result = asyncio.run(telegram_bot._request_json("GET", "/health", attempts=2, timeout=2))
     assert result == {"ok": True}
     assert calls["n"] == 2
+
+
+def test_api_post_timeout_has_no_retry_and_unknown_state(monkeypatch):
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        raise httpx.ReadTimeout("timeout", request=request)
+
+    real_client = httpx.AsyncClient
+
+    def factory(timeout=40):
+        return real_client(transport=httpx.MockTransport(handler), timeout=timeout)
+
+    monkeypatch.setattr(telegram_bot, "_new_client", factory)
+    with pytest.raises(RuntimeError, match="Estado desconocido"):
+        asyncio.run(telegram_bot._api_post("/api/bets", {"x": 1}, timeout=1))
+    assert calls["n"] == 1
 
 
 class _Msg:

@@ -11,7 +11,8 @@ import math
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import datetime, time, timezone
+from zoneinfo import ZoneInfo
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import config
@@ -36,8 +37,29 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _local_tz() -> ZoneInfo:
+    try:
+        return ZoneInfo(config.TIMEZONE)
+    except Exception:
+        return ZoneInfo("UTC")
+
+
+def _today_local() -> str:
+    """Fecha operativa local (default America/Bogota), no UTC."""
+    return datetime.now(_local_tz()).date().isoformat()
+
+
+def _local_day_bounds_utc() -> Tuple[str, str]:
+    tz = _local_tz()
+    today = datetime.now(tz).date()
+    start = datetime.combine(today, time.min, tzinfo=tz).astimezone(timezone.utc)
+    end = datetime.combine(today, time.max, tzinfo=tz).astimezone(timezone.utc)
+    return start.isoformat(), end.isoformat()
+
+
+# Compatibilidad con tests/scripts viejos.
 def _today_utc() -> str:
-    return datetime.now(timezone.utc).date().isoformat()
+    return _today_local()
 
 
 def _json_map(raw: Any) -> Dict[str, float]:
@@ -180,6 +202,12 @@ class Database:
                     odds_close REAL,
                     clv REAL
                 );
+                CREATE TABLE IF NOT EXISTS player_positions (
+                    player_key TEXT PRIMARY KEY,
+                    player_name TEXT,
+                    position TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -235,7 +263,7 @@ class Database:
                          daily_exposure_date, player_exposure_cop, market_exposure_cop)
                     VALUES (1, ?, ?, ?, 0, ?, '{}', '{}')
                     """,
-                    (config.INITIAL_BANKROLL_COP, config.INITIAL_BANKROLL_COP, _utc_now(), _today_utc()),
+                    (config.INITIAL_BANKROLL_COP, config.INITIAL_BANKROLL_COP, _utc_now(), _today_local()),
                 )
         except Exception:
             try:
@@ -379,6 +407,7 @@ class Database:
                     WHERE match_key = ? AND market = ?
                       AND (selection = ? OR (player IS NOT NULL AND player = ?))
                       AND (line = ? OR (line IS NULL AND ? IS NULL))
+                      AND (side = ? OR (side IS NULL AND ? IS NULL))
                       AND closing_odds IS NULL
                     """,
                     (
@@ -390,6 +419,8 @@ class Database:
                         row.get("player"),
                         row.get("line"),
                         row.get("line"),
+                        row.get("side"),
+                        row.get("side"),
                     ),
                 )
                 # CLV de apuestas vinculadas.
@@ -401,6 +432,7 @@ class Database:
                     WHERE oh.match_key = ? AND oh.market = ?
                       AND (oh.selection = ? OR (oh.player IS NOT NULL AND oh.player = ?))
                       AND (oh.line = ? OR (oh.line IS NULL AND ? IS NULL))
+                      AND (oh.side = ? OR (oh.side IS NULL AND ? IS NULL))
                     """,
                     (
                         row["match_key"],
@@ -409,6 +441,8 @@ class Database:
                         row.get("player"),
                         row.get("line"),
                         row.get("line"),
+                        row.get("side"),
+                        row.get("side"),
                     ),
                 ).fetchall()
                 for bet in bets:
@@ -438,9 +472,10 @@ class Database:
                 WHERE match_key = ? AND market = ?
                   AND (selection = ? OR (player IS NOT NULL AND player = ?))
                   AND (line = ? OR (line IS NULL AND ? IS NULL))
+                  AND (side = ? OR (side IS NULL AND ? IS NULL))
                 ORDER BY id DESC LIMIT 1
                 """,
-                (match_key, market, selection, player, line, line),
+                (match_key, market, selection, player, line, line, side, side),
             ).fetchone()
             return dict(row) if row else None
         finally:
@@ -462,6 +497,7 @@ class Database:
                     WHERE match_key = ? AND market = ?
                       AND (selection = ? OR (player IS NOT NULL AND player = ?))
                       AND (line = ? OR (line IS NULL AND ? IS NULL))
+                      AND (side = ? OR (side IS NULL AND ? IS NULL))
                     ORDER BY id DESC LIMIT 1
                     """,
                     (
@@ -471,6 +507,8 @@ class Database:
                         bet.get("player"),
                         bet.get("line"),
                         bet.get("line"),
+                        bet.get("side"),
+                        bet.get("side"),
                     ),
                 ).fetchone()
                 if close:
@@ -558,7 +596,7 @@ class Database:
             st.update(dict(stats))
             staked = float(st["staked_settled"] or 0)
             st["roi_pct"] = round((float(st["total_profit"] or 0) / staked) * 100, 2) if staked > 0 else 0.0
-            if st.get("daily_exposure_date") != _today_utc():
+            if st.get("daily_exposure_date") != _today_local():
                 st["daily_exposure_cop"] = 0.0
             st["player_exposure"] = _json_map(st.get("player_exposure_cop"))
             st["market_exposure"] = _json_map(st.get("market_exposure_cop"))
@@ -613,7 +651,6 @@ class Database:
         with self._transaction() as conn:
             st = self._bankroll_row(conn)
             current = float(st["current_cop"])
-            initial = float(st["initial_cop"])
             pending = float(
                 conn.execute("SELECT COALESCE(SUM(stake_cop), 0) FROM bets WHERE status='PENDING'").fetchone()[0]
             )
@@ -623,10 +660,10 @@ class Database:
             if enforce_limits:
                 if stake > equity * config.MAX_STAKE_PCT + 1e-6:
                     raise ExposureLimitError(
-                        f"Stake {stake:.0f} supera MAX_STAKE_PCT={config.MAX_STAKE_PCT:.0%} del bankroll"
+                        f"Stake {stake:.0f} supera MAX_STAKE_PCT={config.MAX_STAKE_PCT:.0%} del equity"
                     )
 
-            today = _today_utc()
+            today = _today_local()
             daily_used = float(st.get("daily_exposure_cop") or 0.0)
             if st.get("daily_exposure_date") != today:
                 daily_used = 0.0
@@ -634,17 +671,18 @@ class Database:
             market_map = _json_map(st.get("market_exposure_cop"))
 
             if enforce_limits:
-                if daily_used + stake > max(initial, equity) * config.MAX_DAILY_EXPOSURE_PCT + 1e-6:
+                risk_equity = max(1.0, equity)
+                if daily_used + stake > risk_equity * config.MAX_DAILY_EXPOSURE_PCT + 1e-6:
                     raise ExposureLimitError(
-                        f"Exposicion diaria superaria {config.MAX_DAILY_EXPOSURE_PCT:.0%} del bankroll"
+                        f"Exposicion diaria superaria {config.MAX_DAILY_EXPOSURE_PCT:.0%} del equity"
                     )
-                if player_key and player_map.get(player_key, 0.0) + stake > max(initial, equity) * config.MAX_PLAYER_EXPOSURE_PCT + 1e-6:
+                if player_key and player_map.get(player_key, 0.0) + stake > risk_equity * config.MAX_PLAYER_EXPOSURE_PCT + 1e-6:
                     raise ExposureLimitError(
-                        f"Exposicion por jugador superaria {config.MAX_PLAYER_EXPOSURE_PCT:.0%} del bankroll"
+                        f"Exposicion por jugador superaria {config.MAX_PLAYER_EXPOSURE_PCT:.0%} del equity"
                     )
-                if market_map.get(market_key, 0.0) + stake > max(initial, equity) * config.MAX_MARKET_EXPOSURE_PCT + 1e-6:
+                if market_map.get(market_key, 0.0) + stake > risk_equity * config.MAX_MARKET_EXPOSURE_PCT + 1e-6:
                     raise ExposureLimitError(
-                        f"Exposicion por mercado superaria {config.MAX_MARKET_EXPOSURE_PCT:.0%} del bankroll"
+                        f"Exposicion por mercado superaria {config.MAX_MARKET_EXPOSURE_PCT:.0%} del equity"
                     )
 
             potential = round(stake * odds, 2)
@@ -786,11 +824,19 @@ class Database:
         """Exposicion viva calculada desde la tabla, para auditar los campos."""
         conn = self._connect()
         try:
-            today = _today_utc()
-            daily = conn.execute(
-                "SELECT COALESCE(SUM(stake_cop),0) FROM bets WHERE substr(created_at,1,10)=?",
-                (today,),
-            ).fetchone()[0]
+            today = _today_local()
+            tz = _local_tz()
+            rows = conn.execute("SELECT created_at, stake_cop FROM bets").fetchall()
+            daily = 0.0
+            for row in rows:
+                try:
+                    created = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
+                    if created.tzinfo is None:
+                        created = created.replace(tzinfo=timezone.utc)
+                    if created.astimezone(tz).date().isoformat() == today:
+                        daily += float(row["stake_cop"] or 0.0)
+                except (TypeError, ValueError):
+                    continue
             pending = conn.execute(
                 "SELECT COALESCE(SUM(stake_cop),0) FROM bets WHERE status='PENDING'"
             ).fetchone()[0]
@@ -828,7 +874,7 @@ class Database:
             rows = conn.execute(
                 f"""
                 SELECT captured_at, match_key, bookmaker, market, selection, line,
-                       odds, player, side, closing_odds, closing_at
+                       odds, player, side, closing_odds, closing_at, bet_id
                 FROM odds_history
                 {where}
                 ORDER BY captured_at DESC, id DESC
@@ -839,3 +885,39 @@ class Database:
             return [dict(row) for row in rows]
         finally:
             conn.close()
+
+    def get_player_positions(self) -> Dict[str, str]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT player_key, position FROM player_positions").fetchall()
+            return {str(row["player_key"]): str(row["position"]) for row in rows if row["position"]}
+        finally:
+            conn.close()
+
+    def upsert_player_positions(self, positions: Dict[str, str]) -> int:
+        if not positions:
+            return 0
+        now = _utc_now()
+        with self._transaction() as conn:
+            conn.executemany(
+                """
+                INSERT INTO player_positions (player_key, player_name, position, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(player_key) DO UPDATE SET
+                    position = excluded.position,
+                    updated_at = excluded.updated_at
+                """,
+                [(key, key, str(pos).upper(), now) for key, pos in positions.items() if pos],
+            )
+        return len(positions)
+
+    def purge_old_odds(self, days: int = config.ODDS_HISTORY_DAYS) -> int:
+        days = max(1, int(days))
+        cutoff = datetime.now(timezone.utc).timestamp() - days * 86400
+        cutoff_iso = datetime.fromtimestamp(cutoff, tz=timezone.utc).isoformat()
+        with self._transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM odds_history WHERE captured_at < ? AND bet_id IS NULL",
+                (cutoff_iso,),
+            )
+            return int(cur.rowcount or 0)

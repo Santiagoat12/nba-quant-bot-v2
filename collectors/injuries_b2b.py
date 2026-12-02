@@ -54,7 +54,7 @@ def _normalize_status(raw: str) -> str:
         return "QUESTIONABLE"
     if "GTD" in text or "GAME TIME" in text:
         return "GTD"
-    if "DAY" in text and "DAY" in text:
+    if "DAY" in text and ("TO" in text or "DTD" in text):
         return "DAY-TO-DAY"
     return text
 
@@ -101,20 +101,22 @@ def fetch_nba_injuries(
             updated = _parse_datetime(
                 inj.get("date") or inj.get("updatedAt") or athlete.get("updatedAt")
             )
-            if updated is not None and (now - updated) > timedelta(hours=max_age_hours):
-                stale_skipped += 1
-                continue
-
             status = _normalize_status(str(inj.get("status") or athlete.get("status") or ""))
             detail = (inj.get("shortComment") or inj.get("longComment") or "").strip()
-            pos = (
+            # El filtro de 48h solo aplica a estados dia-a-dia. Un OUT
+            # confirmado no debe desaparecer por la fecha del reporte.
+            if status in {"QUESTIONABLE", "GTD", "DAY-TO-DAY"}:
+                if updated is not None and (now - updated) > timedelta(hours=max_age_hours):
+                    stale_skipped += 1
+                    continue
+            espn_pos = (
                 (athlete.get("position") or {}).get("abbreviation")
                 if isinstance(athlete.get("position"), dict)
                 else athlete.get("position")
             ) or inj.get("position") or ""
             entry = _find_stats(player_stats, pname) or {}
+            pos = entry.get("position") or espn_pos
             minutes = float(entry.get("min_season") or entry.get("min_l10") or 0.0)
-            usage = float(entry.get("usage_rate") or 1.0)
 
             rec = {
                 "player": pname,
@@ -125,7 +127,6 @@ def fetch_nba_injuries(
                 "detail": detail[:200],
                 "position": str(pos).upper()[:3],
                 "minutes": round(minutes, 1),
-                "usage_rate": usage,
                 "updated_at": updated.isoformat() if updated else None,
             }
             norm = normalize_name(pname)
@@ -149,13 +150,15 @@ def fetch_nba_injuries(
     }
 
 
-def _get_teams_on_date(date_str: str) -> Set[str]:
+def _get_teams_on_date(date_str: str, errors: Optional[List[str]] = None) -> Set[str]:
     teams: Set[str] = set()
     url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={date_str}"
     try:
         payload = http_get_json(url, headers=ESPN_HEADERS, timeout=12, retries=2).data
     except ScraperError as exc:
         logger.warning("[B2B] scoreboard %s no disponible: %s", date_str, exc)
+        if errors is not None:
+            errors.append(f"scoreboard {date_str}: {getattr(exc, 'status_code', 'error')}")
         return teams
     for ev in payload.get("events", []):
         for comp in ev.get("competitions", []):
@@ -167,36 +170,68 @@ def _get_teams_on_date(date_str: str) -> Set[str]:
     return teams
 
 
-def fetch_back_to_back_teams() -> Dict[str, Any]:
+def fetch_back_to_back_teams(target_dates: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Calcula B2B/3-in-4 por fecha de partido (ET), no solo 'hoy'."""
     now_et = datetime.now(NBA_TZ)
-    dates = [(now_et - timedelta(days=offset)).strftime("%Y%m%d") for offset in range(0, 4)]
-    played_by_date = {d: _get_teams_on_date(d) for d in dates}
-    today = dates[0]
-    playing_today = played_by_date.get(today, set())
-    played_yesterday = played_by_date.get(dates[1], set())
+    if target_dates:
+        targets = sorted({str(d)[:10] for d in target_dates if d})[:14]
+    else:
+        targets = [now_et.date().isoformat()]
+    all_dates = set()
+    for target in targets:
+        try:
+            base = datetime.fromisoformat(target).replace(tzinfo=NBA_TZ).date()
+        except ValueError:
+            continue
+        for offset in range(0, 4):
+            all_dates.add((base - timedelta(days=offset)).strftime("%Y%m%d"))
+    dates = sorted(all_dates)
+    errors: List[str] = []
+    played_by_date = {d: _get_teams_on_date(d, errors) for d in dates}
 
-    team_b2b_type: Dict[str, str] = {}
-    b2b_teams: List[str] = []
-    three_in_four: List[str] = []
-    for team in sorted(playing_today):
-        games = [d for d in dates if team in played_by_date.get(d, set())]
-        if dates[1] in games:
-            b2b_type = "b2b"
-            b2b_teams.append(team)
-        elif len(games) >= 3:
-            b2b_type = "3in4"
-            three_in_four.append(team)
-        else:
-            b2b_type = "none"
-        team_b2b_type[team] = b2b_type
+    by_date: Dict[str, Dict[str, str]] = {}
+    three_by_date: Dict[str, List[str]] = {}
+    b2b_by_date: Dict[str, List[str]] = {}
+    for target in targets:
+        try:
+            base = datetime.fromisoformat(target).replace(tzinfo=NBA_TZ).date()
+        except ValueError:
+            continue
+        target_compact = base.strftime("%Y%m%d")
+        previous = (base - timedelta(days=1)).strftime("%Y%m%d")
+        last4 = [(base - timedelta(days=offset)).strftime("%Y%m%d") for offset in range(0, 4)]
+        playing = played_by_date.get(target_compact, set())
+        types: Dict[str, str] = {}
+        b2b: List[str] = []
+        three: List[str] = []
+        for team in sorted(playing):
+            games = [d for d in last4 if team in played_by_date.get(d, set())]
+            if previous in games:
+                types[team] = "b2b"
+                b2b.append(team)
+            elif len(games) >= 3:
+                types[team] = "3in4"
+                three.append(team)
+            else:
+                types[team] = "none"
+        by_date[target] = types
+        b2b_by_date[target] = b2b
+        three_by_date[target] = three
 
+    today = targets[0]
+    team_b2b_type = by_date.get(today, {})
     return {
         "date_et": today,
+        "target_dates": targets,
         "dates_checked": dates,
-        "played_yesterday": sorted(played_yesterday),
-        "playing_today": sorted(playing_today),
-        "b2b_teams": b2b_teams,
-        "three_in_four_teams": sorted(three_in_four),
+        "b2b_by_date": b2b_by_date,
+        "three_in_four_by_date": three_by_date,
+        "team_b2b_by_date": by_date,
+        "played_yesterday": sorted(played_by_date.get((datetime.fromisoformat(today).date() - timedelta(days=1)).strftime("%Y%m%d"), set())),
+        "playing_today": sorted(played_by_date.get(datetime.fromisoformat(today).strftime("%Y%m%d"), set())),
+        "b2b_teams": b2b_by_date.get(today, []),
+        "three_in_four_teams": three_by_date.get(today, []),
         "team_b2b_type": team_b2b_type,
         "fetched_at": datetime.now(timezone.utc).isoformat(),
+        **({"error": "; ".join(errors)} if errors else {}),
     }

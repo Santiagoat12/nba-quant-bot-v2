@@ -3,7 +3,7 @@ import sqlite3
 import pytest
 
 import config
-from storage.db import BankrollError, Database, ExposureLimitError
+from storage.db import BankrollError, Database, ExposureLimitError, _local_day_bounds_utc
 
 
 def _db(tmp_path):
@@ -166,3 +166,34 @@ def test_snapshot_roundtrip(tmp_path):
     db.save_snapshot("picks", {"tier_a": [1], "tier_b": []})
     snap = db.get_latest_snapshot("picks")
     assert snap["data"]["tier_a"] == [1]
+
+
+def test_pending_exposure_uses_bogota_day(tmp_path):
+    db = _db(tmp_path)
+    bet_id = db.add_bet("NBA", "BetPlay", "Puntos", "x", 1.8, 500, "A")
+    start_utc, _ = _local_day_bounds_utc()
+    from datetime import datetime, timedelta, timezone
+    local_start = datetime.fromisoformat(start_utc)
+    created = (local_start + timedelta(hours=1)).astimezone(timezone.utc).isoformat()
+    with db._transaction() as conn:
+        conn.execute("UPDATE bets SET created_at = ? WHERE id = ?", (created, bet_id))
+    assert db.pending_exposure()["daily_stakes"] == 500
+    with db._transaction() as conn:
+        conn.execute("UPDATE bets SET created_at = ? WHERE id = ?", ("2020-01-01T02:00:00+00:00", bet_id))
+    assert db.pending_exposure()["daily_stakes"] == 0
+
+
+def test_odds_history_retention_keeps_bet_odds(tmp_path):
+    db = _db(tmp_path)
+    old = "2020-01-01T00:00:00+00:00"
+    db.record_odds_batch([{
+        "captured_at": old, "match_key": "A_vs_B_2026-12-02", "bookmaker": "BetPlay",
+        "market": "player_points", "selection": "LeBron", "line": 24.5, "odds": 1.9,
+    }])
+    bet_id = db.add_bet(
+        "NBA", "BetPlay", "player_points", "LeBron", 1.9, 500, "A",
+        match_key="A_vs_B_2026-12-02", market_code="player_points", player="LeBron", side="over", line=24.5,
+    )
+    removed = db.purge_old_odds(days=30)
+    assert removed == 1
+    assert db.get_odds_history(limit=10)[0]["bet_id"] == bet_id

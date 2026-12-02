@@ -1,4 +1,4 @@
-"""Arranque unico API + bot (v3.2.1).
+"""Arranque unico API + bot (v3.2.3).
 
 - Health check real (sin sleeps fijos).
 - ``--api-only`` o ausencia de token => solo API.
@@ -16,11 +16,12 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Optional, TextIO
 
 import config
 
-LOGS_DIR = "logs"
+LOGS_DIR = str(Path(__file__).resolve().parent / "logs")
 _stop = False
 
 
@@ -101,12 +102,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     api_log = _open_log("api.log")
     bot_log: Optional[TextIO] = None
 
-    token_present = bool(config.TELEGRAM_BOT_TOKEN)
-    bot_enabled = bool(token_present and not args.api_only)
+    token_present = config.telegram_token_valid(config.TELEGRAM_BOT_TOKEN)
+    chat_present = config.telegram_chat_valid(config.TELEGRAM_CHAT_ID)
+    bot_enabled = bool(token_present and chat_present and not args.api_only)
     if args.api_only:
         print("[run_all] Modo --api-only: solo API.")
     elif not token_present:
-        print("[run_all] TELEGRAM_BOT_TOKEN ausente: arranco solo la API (dashboard disponible).")
+        print("[run_all] Bot no iniciado: token ausente/placeholder; arranco solo la API.")
+    elif not chat_present:
+        print("[run_all] Bot no iniciado: TELEGRAM_CHAT_ID ausente/no entero; arranco solo la API.")
 
     print(f"[run_all] Iniciando API v{config.VERSION} en {dashboard_url()}")
     api_proc = subprocess.Popen(

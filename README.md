@@ -1,4 +1,4 @@
-# NBA Quant Bot Colombia — v3.2
+# NBA Quant Bot Colombia — v3.2.3
 
 Bot local de analisis cuantitativo NBA para el mercado regulado de Colombia
 (BetPlay, Rushbet, Stake CO, Betano CO), con API FastAPI, dashboard web en
@@ -68,7 +68,10 @@ Variables mas importantes (ver `.env.example`):
 | Variable | Default | Descripcion |
 |---|---:|---|
 | `DB_PATH` | `data/nba_quant_v3.sqlite` | SQLite local |
-| `API_TOKEN` | vacio | Token de escrituras; si esta vacio solo se permite loopback |
+| `API_TOKEN` | vacio | Obligatorio para POST y `GET /api/nba/contrast`; sin token: 401 |
+| `ALLOWED_HOSTS` | `127.0.0.1,localhost` | Hosts permitidos por TrustedHostMiddleware |
+| `PICKS_MAX_AGE_MIN` | `30` | Antiguedad maxima de picks vigentes |
+| `ENABLE_GAME_PICKS` | `false` | Habilita picks de partido (desactivado por defecto) |
 | `MAX_STAKE_PCT` | `0.02` | Stake maximo por apuesta |
 | `MAX_DAILY_EXPOSURE_PCT` | `0.15` | Exposicion diaria maxima |
 | `MAX_PLAYER_EXPOSURE_PCT` | `0.05` | Exposicion por jugador |
@@ -77,12 +80,23 @@ Variables mas importantes (ver `.env.example`):
 | `BOOTSTRAP_SAMPLES` | `300` | Muestras del bootstrap |
 | `K_EDGE` | `1.0` | Multiplicador de SE para revision |
 | `ENABLE_CLOSING_SCHEDULER` | `true` | Captura automatica de cierres |
+| `AUTO_REFRESH` | `true` | Refresh automatico cada `REFRESH_INTERVAL_MIN` |
+| `TIMEZONE` | `America/Bogota` | Corte diario de exposicion |
+| `STATS_TTL_HOURS` | `6` | TTL de snapshots de stats |
+| `ONE_SIDED_MARGIN` | `0.07` | Margen descontado a props de una cara |
+| `MAX_TOTAL_ADJUSTMENT` | `0.15` | Tope de ajuste total de proyeccion |
+| `ODDS_HISTORY_DAYS` | `30` | Retencion de odds historicas |
 | `KAMBI_MAX_PROP_EVENTS` | `50` | Eventos Kambi a consultar para props |
-| `ALLOW_ONE_SIDED_PROPS` | `true` | Aceptar props Kambi de umbral solo Yes |
+| `ALLOW_ONE_SIDED_PROPS` | `false` | Aceptar props Kambi de una sola cara |
 
 Si expones la API fuera de `127.0.0.1`, define un `API_TOKEN` largo y aleatorio.
-Las escrituras (`POST`) exigen `X-API-Token` o `Authorization: Bearer ...`.
-El dashboard local funciona sin token mientras la API escuche en loopback.
+Las escrituras (`POST`) y `GET /api/nba/contrast` exigen `X-API-Token` o
+`Authorization: Bearer ...`. Sin token configurado, responden 401.
+El dashboard permite guardar el token en `localStorage` (`nba_api_token`) y lo
+envía en el botón Actualizar y en los POST.
+
+`ALLOWED_HOSTS` usa `TrustedHostMiddleware`; por defecto solo acepta
+`127.0.0.1` y `localhost`.
 
 ## Ejecucion
 
@@ -94,9 +108,9 @@ python run_all.py
 python run_all.py --api-only
 ```
 
-Si falta `TELEGRAM_BOT_TOKEN`, `run_all.py` arranca solo la API y lo avisa en una
-linea. Si falta `TELEGRAM_CHAT_ID`, el bot lo intenta detectar con `getUpdates`
-cuando le escribes "hola"; lo guarda en `.env` y nunca imprime el token.
+Si falta `TELEGRAM_BOT_TOKEN` o `TELEGRAM_CHAT_ID` (o no es entero), `run_all.py`
+arranca solo la API y lo avisa en una linea. El bot ya no autodetecta el chat:
+debes configurar `TELEGRAM_CHAT_ID` explicitamente.
 
 o por separado:
 
@@ -180,7 +194,7 @@ Lectura (404 si no hay snapshot):
 - `GET /api/clv` y `GET /api/clv/{bet_id}`
 - `GET /api/exposure`
 
-Escritura (token o loopback):
+Escritura (token obligatorio):
 
 - `POST /api/nba/refresh`
 - `POST /api/bankroll`
@@ -242,14 +256,19 @@ tests/                        pytest
 - **Player props:** BetPlay/Rushbet son la fuente principal de props de jugador.
   Kambi ahora publica props de umbral con el formato
   `"10+ Points Scored By The Player - Including Overtime"` y outcome
-  `OT_YES`/`OT_NO` (solo Yes en la practica). v3.2.1 parsea ambos formatos
-  (umbral y over/under historico). `ALLOW_ONE_SIDED_PROPS=true` permite modelar
-  la cara disponible usando la cuota implicita; si se pone `false`, esos props
-  se descartan. El detalle por evento y una muestra JSON quedan en
-  `summary.scraper` y `data/debug/kambi_betoffer_*.json`.
+  `OT_YES`/`OT_NO` (solo Yes en la practica). v3.2.3 parsea ambos formatos
+  (umbral y over/under historico). `ALLOW_ONE_SIDED_PROPS=false` por defecto;
+  si se activa, solo pueden ser Tier C, se descuenta `ONE_SIDED_MARGIN` y
+  siempre quedan `needs_review`. El detalle por evento y una muestra JSON quedan
+  en `summary.scraper` y `data/debug/kambi_betoffer_*.json`.
 - **Props live:** se capturan y se muestran en el dashboard, pero el motor no
   apuesta props en vivo. Si `summary.funnel.live_props_skipped` es alto y
   `unique_lines` solo contiene live, espera líneas pre-match.
+- **One-sided:** un prop de una sola cara descuenta `ONE_SIDED_MARGIN` (7%),
+  solo puede ser Tier C y siempre queda `needs_review`; si no cumple los
+  umbrales de Tier C, se descarta.
+- **Datos:** las posiciones se cachean en SQLite y se completan por lotes entre
+  reinicios; `summary.scraper_stage` reporta los descartes del scraper.
 - **Push:** en lineas enteras se reporta `push_prob_pct`; el motor usa
   probabilidades condicionadas a no-push. La liquidacion real de push debe
   registrarse como `VOID` manualmente.

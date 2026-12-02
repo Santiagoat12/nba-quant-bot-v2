@@ -1,4 +1,4 @@
-# CHANGELOG v3.2 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬ÂÃƒâ€šÃ‚Â Refactor completo desde v2.2
+# CHANGELOG v3.2 — Refactor completo desde v2.2
 
 Fecha: 2026-12-02
 Rama base: `main` @ `cdb0d59` (v2.2)
@@ -10,7 +10,7 @@ Este changelog documenta el refactor completo solicitado. No se hizo merge a
 
 ---
 
-## Bloque A ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬ÂÃƒâ€šÃ‚Â Modelo estadistico y matematico
+## Bloque A — Modelo estadistico y matematico
 
 ### `models/distributions.py` (NUEVO)
 
@@ -91,7 +91,7 @@ Este changelog documenta el refactor completo solicitado. No se hizo merge a
 
 ---
 
-## Bloque B ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬ÂÃƒâ€šÃ‚Â Scrapers y calidad de datos
+## Bloque B — Scrapers y calidad de datos
 
 ### `utils/rate_limiter.py` (NUEVO)
 
@@ -148,7 +148,7 @@ Este changelog documenta el refactor completo solicitado. No se hizo merge a
 
 ---
 
-## Bloque C ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬ÂÃƒâ€šÃ‚Â Riesgo, bankroll y validacion
+## Bloque C — Riesgo, bankroll y validacion
 
 ### `storage/db.py`
 
@@ -186,12 +186,12 @@ Este changelog documenta el refactor completo solicitado. No se hizo merge a
 
 ---
 
-## Bloque D ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬ÂÃƒâ€šÃ‚Â Arquitectura, concurrencia y seguridad
+## Bloque D — Arquitectura, concurrencia y seguridad
 
 ### `api/server.py`
 
 - `verify_token` con `X-API-Token` / Bearer.
-- Si `API_TOKEN` esta vacio, solo loopback; si esta definido, obligatorio.
+- (Corregido en v3.2.3: `API_TOKEN` es obligatorio siempre; se eliminó loopback.)
 - `threading.Lock` para impedir refrescos concurrentes.
 - `GET /api/nba/picks` ya no bloquea con scraping.
 - Montaje de `StaticFiles` y `/` con `FileResponse`.
@@ -214,7 +214,7 @@ Este changelog documenta el refactor completo solicitado. No se hizo merge a
 
 ---
 
-## Bloque E ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬ÂÃƒâ€šÃ‚Â Dashboard web
+## Bloque E — Dashboard web
 
 ### `api/static/index.html` (NUEVO)
 
@@ -297,7 +297,7 @@ Verificaciones adicionales:
 
 ---
 
-# Continuacion v3.2 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â diagnostico, bot cliente y dashboard interactivo
+# Continuacion v3.2 — diagnostico, bot cliente y dashboard interactivo
 
 ## Diagnostico de Tiers vacios
 
@@ -396,7 +396,7 @@ de secretos, chat id, comandos `/props` y `/summary`, y `run_all --api-only`.
 
 ---
 
-# Fix regresion Kambi ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â player props v3.2.1
+# Fix regresion Kambi — player props v3.2.1
 
 ## Causa raiz
 
@@ -475,3 +475,139 @@ Cuando haya props pre-match, el motor los evalua con una o dos caras.
   `line_label` `10+` y un mercado de partido.
 - Test de prop one-sided en `test_model.py`.
 - Total: **75 passed**.
+
+---
+
+# Auditoría v3.2.2 — P0/P1/P2
+
+## P0
+
+- Props one-sided: se descuenta `ONE_SIDED_MARGIN=0.07` de la cuota
+  implícita; solo Tier C, siempre `needs_review`. Si no cumple umbrales C, se
+  descarta. No se relajó ningún umbral.
+- Exposición diaria con `TIMEZONE` (default `America/Bogota`); el corte ya no
+  ocurre a las 7 PM Colombia.
+- Límites de stake/exposición sobre equity actual (`current + pending`), no
+  `max(initial, equity)`.
+- `_loopback` ya no acepta `testclient`; `API_HOST` público o
+  `X-Forwarded-For`/`X-Real-IP`/`Forwarded` exigen `API_TOKEN`.
+- Todos los handlers de Telegram usan `filters.Chat(TELEGRAM_CHAT_ID)`; un
+  chat ajeno es ignorado. `main` no arranca con token/chat inválidos.
+- TTL `STATS_TTL_HOURS=6` para `player_stats`, `team_metrics` y `player_std`;
+  `refresh_stats=true` sigue forzando.
+
+## P1
+
+- Kambi: patrón `(3|three)[- ]point` corregido; criterios de jugador no
+  reconocidos cuentan como `stat_desconocido`; fixture con los 8 stats en
+  formato `N+`.
+- Mojibake corregido en bot/changelog; test global falla si aparece mojibake
+
+- Placeholders `tu_token_aqui` / `tu_chat_id_aqui` y chat IDs no numéricos se
+  tratan como ausentes; `run_all` no inicia bot con token inválido.
+- Lesiones: filtro 48h solo para QUESTIONABLE/GTD/DAY-TO-DAY; OUT se conserva.
+  `DAY-TO-DAY` corregido; `usage_rate` eliminado y posición tomada de nba_stats.
+- B2B/3-in-4 por fecha de cada partido; match_key en fecha ET; fallback de
+  `normalize_date` avisa en log.
+- Posiciones persistidas en SQLite (`player_positions`) y completadas por
+  lotes de 80 entre refreshes; se reporta cuántas faltan.
+- Distribución empírica con suavizado Laplace; probabilidad estadística
+  limitada a [0.03, 0.97] antes de log-odds.
+- Bootstrap: incertidumbre extra por lesiones/matchup/B2B; Tier se calcula
+  antes del bootstrap; `summary.elapsed_ms` y `refresh_seconds`.
+- Tope `MAX_TOTAL_ADJUSTMENT=0.15` con warning; se guarda bruto y aplicado.
+- Scheduler CLV: set de partidos capturados por día, scrape solo de próximos;
+  `AUTO_REFRESH` cada `REFRESH_INTERVAL_MIN`.
+- Bot `/bet` toma `match_key/player/side/line/market_code` del pick, valida
+  stake contra equity y registra CLV.
+
+## P2
+
+- `rate_limiter` acepta `expected_status`; los 404/403 esperados de
+  Stake/Betano se registran INFO, no ERROR.
+- Stake: `_implied_stake_probability` documenta que `provider_prob` incluye
+  margen; alias histórico conservado.
+- Kambi freshness desactivada por defecto (`KAMBI_FRESHNESS_SECONDS=0`).
+- Telegram: tarjetas y listas dinámicas en HTML con `html.escape`.
+- `odds_history` retención `ODDS_HISTORY_DAYS=30`; `requirements.lock`;
+  `LOGS_DIR` relativo al repo; imports duplicados limpiados.
+
+## Verificación
+
+```text
+pytest -q: 104 passed
+```
+
+Benchmark sintético de 500 props (mismo entorno, CPU):
+`BOOTSTRAP_SAMPLES=30` ≈ 118.8 s; `=300` ≈ 103.0 s (variación de carga).
+El bootstrap es el costo dominante; `BOOTSTRAP_SAMPLES` es configurable.
+
+## Hallazgos de auditoría (no bloqueantes)
+
+- `utils/player_aliases._score` usa `list(set)` para la inicial+apellido; el
+  orden no es determinista aunque el umbral conservador evita falsos positivos
+  en los casos cubiertos.
+- El dashboard no puede mostrar EV no-vig de un prop one-sided (no hay under);
+  muestra `—` y lo explica.
+- `settle_bet` mantiene la exposición diaria acumulada al liquidar; es
+  intencional (el límite diario es de stakes del día), mientras jugador/mercado
+  se liberan.
+- Stake conserva fallback HTML porque sus endpoints JSON internos devuelven
+  404; Betano conserva fallback hot/trending.
+
+---
+
+# v3.2.3 — Corrección obligatoria
+
+## Cambios que reemplazan v3.2.2
+
+- `ALLOW_ONE_SIDED_PROPS=false` por defecto. Si se activa: `ONE_SIDED_MARGIN`
+  del 7%, solo Tier C con sus umbrales intactos y `needs_review`.
+- `API_TOKEN` es obligatorio para TODAS las escrituras y para
+  `GET /api/nba/contrast`; se eliminó la excepción de loopback y
+  `ALLOW_LOCAL_WRITES`. `TrustedHostMiddleware` usa `ALLOWED_HOSTS`
+  (`127.0.0.1,localhost` por defecto). El dashboard guarda el token en
+  `localStorage["nba_api_token"]` y lo envía en POST/Actualizar.
+- Kambi: mapeo EXACTO por `KAMBI_PROP_LABELS`; se quitó el prefijo `N+`;
+  se agregó `three-point field goals made by the player - including overtime`;
+  se eliminó `KAMBI_PROP_PATTERNS`; labels de jugador sin mapa cuentan como
+  `unmapped_label`. Fixtures con 8 labels N+ y 8 sin N+.
+- Telegram: sin autodetección por `getUpdates`; sin chat id entero válido no
+  arranca. Redacción sobre `getMessage()`, args vaciados, `exc_info` redactado
+  y httpx/httpcore en WARNING. POST sin reintentos y timeout con estado
+  desconocido (`/bank` antes de repetir). Confirmaciones de `/bet` y `/settle`
+  sin `parse_mode`. Chat ajeno no ejecuta handlers ni llama a la API.
+- Lesiones: un OUT antiguo bloquea props del jugador pero no suma bump.
+  Se eliminó `usage_rate`.
+- Bootstrap: se revirtió la incertidumbre inventada por ajustes; solo se
+  ejecuta después de clasificar tier.
+- Kambi freshness: `KAMBI_FRESHNESS_SECONDS=0` desactiva explícitamente el
+  filtro. Default 0.
+
+## Correcciones adicionales
+
+- CLV filtra por `side` en `save_closing_lines`, `get_closing_line` y
+  `compute_clv`.
+- `odds_api_contrast` no devuelve URL, texto ni body; solo tipo/status.
+- Betano/Stake: handicap con signo al final, descarte `|línea|>40`, epoch ms
+  a ISO UTC, merge prefiere start parseable, selección `X` no mapea a equipo y
+  filtros de ganador/total por listas blancas.
+- `ENABLE_GAME_PICKS=false` por defecto.
+- `player_aliases._score` sin reglas de subconjunto/último token.
+- Rechazo `team_mismatch`.
+- Fallo cerrado si ESPN/B2B fallan; TTL de stats no sobrescribe snapshots
+  vacíos y bloquea picks con motivo.
+- `/api/nba/picks`: antigüedad máxima 30 min (`PICKS_MAX_AGE_MIN`), partidos
+  iniciados, `start_time` inválido y parlays con pierna iniciada se excluyen;
+  `stale` y `stale_reason`. Dashboard y bot los muestran.
+- Exposición diaria por día Bogotá convirtiendo `created_at`; límites con
+  equity = disponible + pendiente; consumo acumulado entre picks.
+- `run_all` continúa solo API si token/chat faltan o son inválidos, una línea.
+- Requirements fijados a las versiones solicitadas; lock coherente.
+
+## Verificación
+
+`pytest` completo: 130 passed (sin red). Se eliminaron tests de autodetección
+de chat (comportamiento eliminado) y se actualizaron los tests que asumían
+OUT con bump, loopback sin token, `ALLOW_ONE_SIDED_PROPS=true` y conteo de 8
+props.

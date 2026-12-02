@@ -5,23 +5,52 @@ Version 3.2. Todos los valores sensibles se leen desde variables de entorno /
 """
 
 import os
+import re
 from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "3.2.0"
+VERSION = "3.2.3"
+TIMEZONE = os.getenv("TIMEZONE", "America/Bogota")
+
+_PLACEHOLDERS = {
+    "",
+    "tu_token_aqui",
+    "tu_chat_id_aqui",
+    "changeme",
+    "your_token_here",
+    "your_chat_id_here",
+}
+
+
+def _clean_env(name: str) -> str:
+    value = (os.getenv(name, "") or "").strip()
+    return "" if value.lower() in _PLACEHOLDERS else value
+
+
+def telegram_token_valid(token: str = "") -> bool:
+    value = (token or "").strip()
+    return bool(re.fullmatch(r"\d{6,}:[A-Za-z0-9_-]{30,}", value))
+
+
+def telegram_chat_valid(chat_id: str = "") -> bool:
+    return bool(re.fullmatch(r"-?\d{3,}", (chat_id or "").strip()))
 
 # ---------------------------------------------------------------------------
 # Credenciales / API
 # ---------------------------------------------------------------------------
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")
+TELEGRAM_BOT_TOKEN = _clean_env("TELEGRAM_BOT_TOKEN")
+_chat_raw = _clean_env("TELEGRAM_CHAT_ID")
+TELEGRAM_CHAT_ID = _chat_raw if telegram_chat_valid(_chat_raw) else ""
+ODDS_API_KEY = _clean_env("ODDS_API_KEY")
 
-# Token para endpoints de escritura. Si esta vacio, solo se permiten
-# escrituras desde loopback (dashboard local). Nunca se escribe en logs.
-API_TOKEN = os.getenv("API_TOKEN", "")
-ALLOW_LOCAL_WRITES = os.getenv("ALLOW_LOCAL_WRITES", "true").lower() in {"1", "true", "yes", "on"}
+# Token obligatorio para escrituras y /api/nba/contrast. Sin token: 401.
+API_TOKEN = _clean_env("API_TOKEN")
+ALLOWED_HOSTS = [
+    h.strip()
+    for h in os.getenv("ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
+    if h.strip()
+]
 
 API_HOST = os.getenv("API_HOST", "127.0.0.1")
 API_PORT = int(os.getenv("API_PORT", "8000"))
@@ -32,6 +61,11 @@ API_BASE_URL = os.getenv("API_BASE_URL", f"http://{API_HOST}:{API_PORT}")
 # ---------------------------------------------------------------------------
 DB_PATH = os.getenv("DB_PATH", "data/nba_quant_v3.sqlite")
 REFRESH_INTERVAL_MIN = int(os.getenv("REFRESH_INTERVAL_MIN", "20"))
+AUTO_REFRESH = os.getenv("AUTO_REFRESH", "true").lower() in {"1", "true", "yes", "on"}
+STATS_TTL_HOURS = float(os.getenv("STATS_TTL_HOURS", "6"))
+ODDS_HISTORY_DAYS = int(os.getenv("ODDS_HISTORY_DAYS", "30"))
+PICKS_MAX_AGE_MIN = int(os.getenv("PICKS_MAX_AGE_MIN", "30"))
+ENABLE_GAME_PICKS = os.getenv("ENABLE_GAME_PICKS", "false").lower() in {"1", "true", "yes", "on"}
 ENABLE_CLOSING_SCHEDULER = os.getenv("ENABLE_CLOSING_SCHEDULER", "true").lower() in {"1", "true", "yes", "on"}
 CLOSING_LOOKAHEAD_MIN = int(os.getenv("CLOSING_LOOKAHEAD_MIN", "5"))
 CLOSING_POLL_SECONDS = int(os.getenv("CLOSING_POLL_SECONDS", "45"))
@@ -90,6 +124,8 @@ STD_SHRINK_K = int(os.getenv("STD_SHRINK_K", "5"))
 MIN_GAME_LOGS = int(os.getenv("MIN_GAME_LOGS", "5"))
 GAME_LOGS_LAST_N = int(os.getenv("GAME_LOGS_LAST_N", "15"))
 MAX_INJURY_BUMP = float(os.getenv("MAX_INJURY_BUMP", "0.12"))
+MAX_TOTAL_ADJUSTMENT = float(os.getenv("MAX_TOTAL_ADJUSTMENT", "0.15"))
+ONE_SIDED_MARGIN = float(os.getenv("ONE_SIDED_MARGIN", "0.07"))
 
 # ---------------------------------------------------------------------------
 # Scrapers
@@ -101,12 +137,12 @@ SCRAPER_BACKOFF_BASE = float(os.getenv("SCRAPER_BACKOFF_BASE", "0.6"))
 SCRAPER_TIMEOUT = float(os.getenv("SCRAPER_TIMEOUT", "15"))
 KAMBI_DETAIL_WORKERS = int(os.getenv("KAMBI_DETAIL_WORKERS", "3"))
 KAMBI_MAX_PROP_EVENTS = int(os.getenv("KAMBI_MAX_PROP_EVENTS", "50"))
-KAMBI_FRESHNESS_SECONDS = int(os.getenv("KAMBI_FRESHNESS_SECONDS", "30"))
+KAMBI_FRESHNESS_SECONDS = int(os.getenv("KAMBI_FRESHNESS_SECONDS", "0"))
 KAMBI_DEBUG_SAMPLE = os.getenv("KAMBI_DEBUG_SAMPLE", "true").lower() in {"1", "true", "yes", "on"}
 # Kambi publica actualmente props de umbral ("10+ puntos") solo con outcome
 # Yes (OT_YES). v2.2 exigia over+under y por eso los descartaba. v3.2.1 puede
 # modelar una sola cara usando la cuota implicita; se puede desactivar.
-ALLOW_ONE_SIDED_PROPS = os.getenv("ALLOW_ONE_SIDED_PROPS", "true").lower() in {"1", "true", "yes", "on"}
+ALLOW_ONE_SIDED_PROPS = os.getenv("ALLOW_ONE_SIDED_PROPS", "false").lower() in {"1", "true", "yes", "on"}
 BETANO_MIN_EVENTS = int(os.getenv("BETANO_MIN_EVENTS", "1"))
 DEBUG_HTML_DIR = os.getenv("DEBUG_HTML_DIR", "data/debug")
 

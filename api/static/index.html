@@ -205,6 +205,8 @@
       <span id="last-update">Sin datos</span>
       <div class="chips" id="book-chips"></div>
     </div>
+    <input type="password" id="api-token" placeholder="API token" autocomplete="off" style="width:140px">
+    <button class="btn" onclick="saveToken()">Guardar token</button>
     <button class="btn primary" id="refresh-btn" onclick="triggerRefresh()">
       <span id="refresh-icon">🔄</span><span id="refresh-label">Actualizar</span>
     </button>
@@ -330,8 +332,22 @@ function toast(message, type) {
   el._timer = setTimeout(() => el.className = 'toast', 4200);
 }
 function tokenHeaders() {
-  const token = localStorage.getItem('nba_api_token');
-  return token ? { 'X-API-Token': token } : {};
+  try {
+    const token = localStorage.getItem('nba_api_token');
+    return token ? { 'X-API-Token': token } : {};
+  } catch (_) {
+    return {};
+  }
+}
+function saveToken() {
+  try {
+    const value = (document.getElementById('api-token')?.value || '').trim();
+    if (value) localStorage.setItem('nba_api_token', value);
+    else localStorage.removeItem('nba_api_token');
+    toast(value ? 'Token guardado en este navegador.' : 'Token borrado.', 'ok');
+  } catch (_) {
+    toast('No pude guardar el token en localStorage.', 'error');
+  }
 }
 async function fetchJson(path, opts) {
   const response = await fetch(`${API}${path}`, { ...(opts || {}), headers: { ...(opts?.headers || {}), ...tokenHeaders() } });
@@ -685,7 +701,13 @@ function renderFunnel() {
 
 function renderStatus() {
   const el = document.getElementById('last-update');
-  el.textContent = state.lastUpdated ? `Actualizado: ${new Date(state.lastUpdated).toLocaleString()}` : 'Sin snapshot';
+  const stale = state.summary?.stale_reason;
+  const blocked = state.summary?.blocked_reason;
+  el.textContent = blocked
+    ? `⚠️ Refresh bloqueado: ${blocked}`
+    : (stale
+      ? `⚠️ ${stale} · último snapshot: ${state.lastUpdated ? new Date(state.lastUpdated).toLocaleString() : '?'}`
+      : (state.lastUpdated ? `Actualizado: ${new Date(state.lastUpdated).toLocaleString()}` : 'Sin snapshot'));
   const counts = state.summary?.book_counts || state.summary?.funnel?.book_lines || {};
   const chips = Object.entries(counts).filter(([, v]) => v).map(([k, v]) => `<span class="chip">${esc(k)}: ${v}</span>`);
   document.getElementById('book-chips').innerHTML = chips.join('');
@@ -897,6 +919,11 @@ setInterval(() => {
   if (!state.loading && !state.refreshing && !state.status?.running && !document.hidden) loadAll({ silent: true });
 }, 30000);
 
+try {
+  const saved = localStorage.getItem('nba_api_token');
+  const input = document.getElementById('api-token');
+  if (saved && input) input.value = saved;
+} catch (_) {}
 loadAll();
 </script>
 </body>

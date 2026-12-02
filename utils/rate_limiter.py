@@ -136,6 +136,7 @@ def http_get(
     session: Any = None,
     impersonate: str = "chrome",
     limiter: Optional[TokenBucket] = None,
+    expected_status: Optional[set[int]] = None,
 ) -> Any:
     """GET con rate limit y reintentos. Lanza ``ScraperError`` tras agotar."""
     limiter = limiter or GLOBAL_LIMITER
@@ -181,13 +182,16 @@ def http_get(
             time.sleep(delay)
             continue
 
-        logger.error(
-            "[HTTP] fallo definitivo status=%s len=%s url=%s body_head=%r",
-            status,
-            body_len,
-            url,
-            body[:220],
-        )
+        if status in (expected_status or set()):
+            logger.info("[HTTP] status esperado %s len=%s url=%s", status, body_len, url)
+        else:
+            logger.error(
+                "[HTTP] fallo definitivo status=%s len=%s url=%s body_head=%r",
+                status,
+                body_len,
+                url,
+                body[:220],
+            )
         raise ScraperError(
             f"HTTP {status} para {url}",
             status_code=status,
@@ -215,6 +219,7 @@ def http_get_json(
     session: Any = None,
     impersonate: str = "chrome",
     limiter: Optional[TokenBucket] = None,
+    expected_status: Optional[set[int]] = None,
 ) -> JsonResponse:
     response = http_get(
         url,
@@ -224,6 +229,7 @@ def http_get_json(
         session=session,
         impersonate=impersonate,
         limiter=limiter,
+        expected_status=expected_status,
     )
     body = getattr(response, "text", "") or ""
     try:

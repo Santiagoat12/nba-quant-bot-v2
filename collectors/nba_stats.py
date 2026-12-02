@@ -14,7 +14,7 @@ import logging
 import math
 import time
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -361,14 +361,20 @@ def fetch_player_baselines(season: Optional[str] = None) -> Dict[str, Dict[str, 
     return players
 
 
-def fetch_player_positions(player_stats: Dict[str, Dict[str, Any]], max_lookups: int = 80) -> Dict[str, str]:
+def fetch_player_positions(
+    player_stats: Dict[str, Dict[str, Any]],
+    max_lookups: int = 80,
+    cached_positions: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
     """Obtiene posicion PG/SG/SF/PF/C.
 
     Primero intenta un endpoint masivo; si no existe la columna, cae a
-    ``CommonPlayerInfo`` para los jugadores con mas minutos (limite para no
-    hacer 400 llamadas en cada refresh).
+    ``CommonPlayerInfo`` para los jugadores con mas minutos. Las posiciones
+    ya conocidas (SQLite) se reutilizan y cada refresh cubre el siguiente
+    lote de hasta 80 jugadores.
     """
-    positions: Dict[str, str] = dict(_POSITION_CACHE)
+    positions: Dict[str, str] = dict(cached_positions or {})
+    positions.update(_POSITION_CACHE)
     season = _current_nba_season()
 
     # Intento masivo (columnas varian entre temporadas/versiones).
@@ -421,6 +427,14 @@ def fetch_player_positions(player_stats: Dict[str, Dict[str, Any]], max_lookups:
     for key, entry in player_stats.items():
         if key in positions:
             entry["position"] = positions[key]
+    remaining = [k for k in player_stats if k not in positions]
+    logger.info(
+        "[NBAStats] posiciones: %s/%s conocidas, %s sin posicion (lote=%s)",
+        len(player_stats) - len(remaining),
+        len(player_stats),
+        len(remaining),
+        max_lookups,
+    )
     return positions
 
 

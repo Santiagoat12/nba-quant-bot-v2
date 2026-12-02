@@ -57,8 +57,8 @@ def test_recent_projection_does_not_double_count_l5():
 
 
 def test_injury_bump_same_position_larger_than_other():
-    big = compute_injury_bump("C", [{"player": "A", "status": "OUT", "position": "C", "minutes": 30.0}], 30.0)
-    guard = compute_injury_bump("SG", [{"player": "A", "status": "OUT", "position": "C", "minutes": 30.0}], 30.0)
+    big = compute_injury_bump("C", [{"player": "A", "status": "DOUBTFUL", "position": "C", "minutes": 30.0}], 30.0)
+    guard = compute_injury_bump("SG", [{"player": "A", "status": "DOUBTFUL", "position": "C", "minutes": 30.0}], 30.0)
     assert big["bump"] > guard["bump"]
     assert big["bump"] <= 1.13
 
@@ -66,7 +66,8 @@ def test_injury_bump_same_position_larger_than_other():
 def test_injury_status_weights():
     out = compute_injury_bump("PG", [{"status": "OUT", "position": "PG", "minutes": 30}], 30)
     gtd = compute_injury_bump("PG", [{"status": "GTD", "position": "PG", "minutes": 30}], 30)
-    assert out["bump"] > gtd["bump"]
+    assert out["bump"] == 1.0
+    assert gtd["bump"] > out["bump"]
 
 
 def test_matchup_defense_sign_and_home():
@@ -143,6 +144,7 @@ def test_evaluate_player_props_contract():
             "under_odds": 2.10,
             "is_live": False,
             "spread": 3.0,
+            "start_time": "2099-01-01T00:00:00+00:00",
         }
     ]
     std = {
@@ -169,7 +171,8 @@ def test_evaluate_player_props_contract():
     assert pick["payout"]["stake_cop"] > 0
 
 
-def test_one_sided_prop_is_supported():
+def test_one_sided_prop_is_supported(monkeypatch):
+    monkeypatch.setattr(config, "ALLOW_ONE_SIDED_PROPS", True)
     stats = _player_fixture()
     props = [
         {
@@ -182,7 +185,7 @@ def test_one_sided_prop_is_supported():
             "market": "player_points",
             "line": 24.5,
             "line_label": "25+",
-            "over_odds": 1.80,
+            "over_odds": 2.25,
             "under_odds": None,
             "is_live": False,
             "spread": 2.0,
@@ -197,7 +200,7 @@ def test_one_sided_prop_is_supported():
             "market": "player_points",
             "line": 24.5,
             "line_label": "25+",
-            "over_odds": 1.75,
+            "over_odds": 2.20,
             "under_odds": None,
             "is_live": False,
             "spread": 2.0,
@@ -214,7 +217,26 @@ def test_one_sided_prop_is_supported():
     assert picks
     assert picks[0]["market_style"] == "one_sided"
     assert picks[0]["line_label"] == "25+"
+    assert picks[0]["tier"] == "C"
+    assert picks[0]["needs_review"] is True
+    assert picks[0]["one_sided_margin"] == config.ONE_SIDED_MARGIN
+    assert picks[0]["market_prob_pct"] < 100 / 2.20
     assert "one-sided" in " ".join(picks[0]["warnings"])
+
+
+def test_one_sided_props_disabled_by_default(monkeypatch):
+    monkeypatch.setattr(config, "ALLOW_ONE_SIDED_PROPS", False)
+    stats = _player_fixture()
+    props = [{
+        "match_key": "LAL_vs_BOS_2026-12-03", "match_name": "Lakers @ Celtics",
+        "home_abbr": "BOS", "away_abbr": "LAL", "bookmaker": "BetPlay",
+        "player": "LeBron James", "market": "player_points", "line": 24.5,
+        "line_label": "25+", "over_odds": 2.25, "under_odds": None, "is_live": False,
+    }]
+    assert evaluate_player_props(
+        props, stats, {"BOS": {"pace": 100, "def_rtg": 114}},
+        {"by_team": {}, "by_player": {}}, {"b2b_teams": [], "team_b2b_by_type": {}}, 1_000_000,
+    ) == []
 
 
 def test_parlay_blocks_same_player():

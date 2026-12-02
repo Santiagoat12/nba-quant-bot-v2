@@ -47,9 +47,13 @@ def test_kambi_current_threshold_fixture_is_parsed():
     markets, props = [], []
     for bo in fixture["betOffers"]:
         _parse_kambi_betoffer(bo, "BetPlay", "POR_vs_MIN_2026-12-02", _ev_info("POR_vs_MIN_2026-12-02"), markets, props)
-    assert len(props) == 3
+    assert len(props) == 16
     assert kambi_prop_stat("10+ Points Scored By The Player - Including Overtime") == "player_points"
+    assert kambi_prop_stat("Points Scored By The Player - Including Overtime") == "player_points"
     assert kambi_prop_stat("25+ Points, Rebounds & Assists By The Player - Including Overtime") == "player_pra"
+    assert kambi_prop_stat("3-Point Field Goals Made By The Player - Including Overtime") == "player_threes"
+    assert kambi_prop_stat("N+ Three-Point Field Goals Made By The Player - Including Overtime") == "player_threes"
+    assert kambi_prop_stat("1st Half Points Scored By The Player - Including Overtime") is None
     by_player = {p["player"]: p for p in props}
     assert by_player["Sidy Cissoko"]["line"] == 9.5
     assert by_player["Sidy Cissoko"]["line_label"] == "10+"
@@ -57,10 +61,17 @@ def test_kambi_current_threshold_fixture_is_parsed():
     assert by_player["Sidy Cissoko"]["under_odds"] is None
     assert by_player["Donovan Clingan"]["market"] == "player_rebounds"
     assert by_player["Deni Avdija"]["market"] == "player_pra"
+    assert by_player["Three Guy"]["market"] == "player_threes"
+    assert by_player["Plain Points"]["market"] == "player_points"
+    assert {p["market"] for p in props} == {
+        "player_points", "player_rebounds", "player_pra",
+        "player_assists", "player_pr", "player_pa", "player_ra", "player_threes",
+    }
     assert len(markets) == 1 and markets[0]["market"] == "moneyline"
 
 
-def test_kambi_stale_outcome_is_skipped():
+def test_kambi_stale_outcome_is_skipped(monkeypatch):
+    monkeypatch.setattr("config.KAMBI_FRESHNESS_SECONDS", 30)
     old = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
     bo = {
         "criterion": {"englishLabel": "Points scored by the player - including overtime"},

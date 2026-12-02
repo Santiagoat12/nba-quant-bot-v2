@@ -54,9 +54,16 @@ def _finish(p_over: float, p_under: float, p_push: float, family: str) -> Dict[s
             "p_push": p_push,
             "family": family,
         }
+    p_over = p_over / denom
+    p_under = p_under / denom
+    # Evita que un game log pequeno produzca probabilidades 0/1 y un EV
+    # artificial antes de la mezcla en log-odds.
+    p_over = max(0.03, min(0.97, p_over))
+    p_under = max(0.03, min(0.97, p_under))
+    total = p_over + p_under
     return {
-        "p_over": p_over / denom,
-        "p_under": p_under / denom,
+        "p_over": p_over / total,
+        "p_under": p_under / total,
         "p_push": p_push,
         "family": family,
     }
@@ -121,8 +128,10 @@ def empirical_over_under(samples: Sequence[float], line: float) -> Dict[str, Any
     arr = np.asarray([float(x) for x in samples if x is not None and math.isfinite(float(x))], dtype=float)
     if arr.size < 3:
         return {"p_over": 0.5, "p_under": 0.5, "p_push": 0.0, "family": "empirical_insufficient"}
-    p_over = float(np.mean(arr > line))
-    p_under = float(np.mean(arr < line))
+    # Suavizado de Laplace: evita 0/1 con muestras pequenas.
+    n = arr.size
+    p_over = float((np.sum(arr > line) + 1.0) / (n + 2.0))
+    p_under = float((np.sum(arr < line) + 1.0) / (n + 2.0))
     p_push = float(np.mean(np.isclose(arr, line)))
     return _finish(p_over, p_under, p_push, "empirical")
 
@@ -163,13 +172,13 @@ def over_under_probability(
     return truncated_normal_over_under(projection, std, line)
 
 
-def sample_projection(projection: float, std: float, n_eff: float, rng: np.random.Generator) -> float:
-    """Bootstrap parametrico de la media proyectada.
-
-    La incertidumbre de la media baja con ``sqrt(n_eff)``. No usamos la std
-    individual completa porque el edge es sobre la *media* del jugador, no
-    sobre un partido suelto.
-    """
+def sample_projection(
+    projection: float,
+    std: float,
+    n_eff: float,
+    rng: np.random.Generator,
+) -> float:
+    """Bootstrap parametrico de la media proyectada."""
     n_eff = max(1.0, float(n_eff or 1.0))
     se = max(0.05, float(std or 1.0) / math.sqrt(n_eff))
     return float(rng.normal(projection, se))

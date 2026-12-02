@@ -11,8 +11,13 @@ def client(tmp_path, monkeypatch):
     db = Database(str(tmp_path / "api.sqlite"))
     monkeypatch.setattr(server, "db", db)
     monkeypatch.setattr(config, "ENABLE_CLOSING_SCHEDULER", False)
-    monkeypatch.setattr(config, "API_TOKEN", "")
-    with TestClient(server.app) as test_client:
+    monkeypatch.setattr(config, "AUTO_REFRESH", False)
+    monkeypatch.setattr(config, "API_HOST", "127.0.0.1")
+    monkeypatch.setattr(config, "API_TOKEN", "test-token")
+    with TestClient(
+        server.app,
+        headers={"X-API-Token": "test-token", "Host": "127.0.0.1"},
+    ) as test_client:
         yield test_client, db
 
 
@@ -35,7 +40,6 @@ def test_get_without_snapshot_returns_404(client):
 
 def test_write_endpoint_auth(client, monkeypatch):
     test_client, _ = client
-    # Local writes permitidas sin API_TOKEN.
     ok = test_client.post(
         "/api/bets",
         json={
@@ -57,6 +61,12 @@ def test_write_endpoint_auth(client, monkeypatch):
         "/api/bankroll", json={"current_cop": 10000}, headers={"X-API-Token": "secret-token"}
     )
     assert allowed.status_code == 200
+
+
+def test_contrast_requires_token(client):
+    test_client, _ = client
+    response = test_client.get("/api/nba/contrast", headers={"X-API-Token": "wrong"})
+    assert response.status_code == 401
 
 
 def test_bet_limit_returns_409(client):
@@ -91,7 +101,7 @@ def test_picks_served_after_snapshot(client):
                 },
                 "unmatched_players": [{"player": "X", "count": 1, "books": ["BetPlay"]}],
             },
-            "tier_a": [{"selection": "x"}],
+            "tier_a": [{"selection": "x", "match_key": "A_vs_B_2026-12-02", "start_time": "2099-01-01T00:00:00+00:00"}],
             "tier_b": [],
             "tier_c": [],
             "parlays": [],
@@ -104,6 +114,52 @@ def test_picks_served_after_snapshot(client):
     assert body["updated_at"]
     assert body["summary"]["funnel"]["top_reason"]["reason"] == "no_tier"
     assert body["unmatched_players"][0]["player"] == "X"
+
+
+def _pick(start, name="x", mkey="A_vs_B_2026-12-02"):
+    return {"selection": name, "match_key": mkey, "start_time": start}
+
+
+def test_picks_stale_when_snapshot_old(client, monkeypatch):
+    test_client, db = client
+    db.save_snapshot("picks", {"tier_a": [_pick("2099-01-01T00:00:00+00:00")], "tier_b": [], "tier_c": [], "parlays": []})
+    monkeypatch.setattr(server, "_snapshot_age_hours", lambda snap: 31 / 60)
+    body = test_client.get("/api/nba/picks").json()
+    assert body["stale"] is True
+    assert body["tier_a"] == []
+    assert "30" in body["stale_reason"]
+
+
+def test_picks_stale_when_started_and_unknown_start(client):
+    test_client, db = client
+    db.save_snapshot("picks", {
+        "tier_a": [
+            _pick("2020-01-01T00:00:00+00:00", "old"),
+            _pick("", "unknown"),
+        ],
+        "tier_b": [], "tier_c": [], "parlays": [],
+    })
+    body = test_client.get("/api/nba/picks").json()
+    assert body["stale"] is True
+    assert body["tier_a"] == []
+
+
+def test_picks_keeps_only_current_and_drops_started_parlay(client):
+    test_client, db = client
+    future = "2099-01-01T00:00:00+00:00"
+    past = "2020-01-01T00:00:00+00:00"
+    db.save_snapshot("picks", {
+        "tier_a": [_pick(future, "live"), _pick(past, "old")],
+        "tier_b": [], "tier_c": [],
+        "parlays": [
+            {"legs": [_pick(future, "a"), _pick(future, "b")]},
+            {"legs": [_pick(future, "a"), _pick(past, "c")]},
+        ],
+    })
+    body = test_client.get("/api/nba/picks").json()
+    assert body["stale"] is False
+    assert [p["selection"] for p in body["tier_a"]] == ["live"]
+    assert len(body["parlays"]) == 1
 
 
 def test_odds_history_endpoint(client):

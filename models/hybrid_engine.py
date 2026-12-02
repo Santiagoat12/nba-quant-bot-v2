@@ -15,8 +15,9 @@ Puntos centrales del refactor:
 from __future__ import annotations
 
 import math
+import time
 from collections import Counter
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -24,7 +25,6 @@ import config
 from collectors.nba_stats import (
     LEAGUE_AVG_DEFRTG,
     LEAGUE_AVG_PACE,
-    estimate_stat_std,
     get_stat_std,
     resolve_player_entry,
 )
@@ -271,6 +271,8 @@ def compute_injury_bump(
     contributors: List[Dict[str, Any]] = []
 
     for inj in injured_players or []:
+        if str(inj.get("status") or "").upper() == "OUT":
+            continue
         weight = _status_weight(str(inj.get("status") or ""))
         if weight <= 0:
             continue
@@ -282,8 +284,7 @@ def compute_injury_bump(
         else:
             share = 0.10
         minutes = max(0.0, float(inj.get("minutes") or inj.get("min_season") or 0.0))
-        usage = max(0.7, min(1.3, float(inj.get("usage_rate") or 1.0)))
-        contribution = minutes * weight * share * usage
+        contribution = minutes * weight * share
         freed += contribution
         if contribution > 0:
             contributors.append(
@@ -407,8 +408,7 @@ def _risk_remaining(
         return None
     current = float(risk_context.get("current_cop") or 0.0)
     pending = float(risk_context.get("pending_cop") or 0.0)
-    initial = float(risk_context.get("initial_cop") or 0.0)
-    equity = max(initial, current + pending, 1.0)
+    equity = max(1.0, current + pending)
     daily_used = float(risk_context.get("daily_exposure_cop") or 0.0)
     player_map = risk_context.get("player_exposure") or {}
     market_map = risk_context.get("market_exposure") or {}
@@ -421,6 +421,24 @@ def _risk_remaining(
         max(0.0, market_limit - float(market_map.get(market_key, 0.0) or 0.0)),
     )
     return max(0.0, remaining)
+
+
+def _consume_risk(
+    risk_context: Optional[Dict[str, Any]],
+    player_key: str,
+    market_key: str,
+    stake: float,
+) -> None:
+    """Acumula el stake aceptado para que el siguiente pick vea menos cupo."""
+    if not risk_context:
+        return
+    risk_context["daily_exposure_cop"] = float(risk_context.get("daily_exposure_cop") or 0.0) + stake
+    player_map = risk_context.get("player_exposure")
+    if isinstance(player_map, dict):
+        player_map[player_key] = float(player_map.get(player_key, 0.0) or 0.0) + stake
+    market_map = risk_context.get("market_exposure")
+    if isinstance(market_map, dict):
+        market_map[market_key] = float(market_map.get(market_key, 0.0) or 0.0) + stake
 
 
 def _cap_stake_by_risk(stake: int, remaining: Optional[float]) -> int:
@@ -445,17 +463,17 @@ def evaluate_player_props(
     diagnostics: Optional[Any] = None,
     risk_context: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    from models.funnel import Funnel
-
     funnel: Funnel = diagnostics if isinstance(diagnostics, Funnel) else Funnel()
     inj_by_player = _injury_lookup(injuries or {})
     inj_by_team = (injuries or {}).get("by_team", {})
     if isinstance(b2b_info, dict):
         b2b_set = set(b2b_info.get("b2b_teams", []))
         b2b_types = b2b_info.get("team_b2b_type", {})
+        b2b_by_date = b2b_info.get("team_b2b_by_date", {})
     else:
         b2b_set = set(b2b_info or [])
         b2b_types = {}
+        b2b_by_date = {}
 
     # Agrupamos por linea canonica. Los book-level entries se conservan para
     # calcular la mejor cuota y el consenso sin margen.
@@ -536,7 +554,10 @@ def evaluate_player_props(
             # Kambi hoy publica props de umbral solo con outcome Yes. Usamos
             # la cuota implicita de esa cara; no inventamos un under.
             one_sided = True
-            p_mkt_over = float(np.mean(over_implied))
+            raw_implied = float(np.mean(over_implied))
+            # 1/cuota incluye margen. Descontamos un margen conservador para
+            # no sobreestimar el EV de una sola cara.
+            p_mkt_over = max(0.03, min(0.97, raw_implied * (1.0 - config.ONE_SIDED_MARGIN)))
             p_mkt_under = 0.0
         else:
             p_mkt_over = float(np.mean(novig_overs))
@@ -548,6 +569,7 @@ def evaluate_player_props(
             for key in keys:
                 funnel.reject(key, "projection_zero")
             continue
+        base_proj = proj
         for key in keys:
             funnel.mark("projection", key)
 
@@ -577,6 +599,10 @@ def evaluate_player_props(
             is_home = True
         elif player_team and player_team == sample_e.get("away_abbr"):
             opp_team = sample_e.get("home_abbr", "")
+        if player_team not in (sample_e.get("home_abbr"), sample_e.get("away_abbr")):
+            for key in keys:
+                funnel.reject(key, "team_mismatch")
+            continue
         spread = float(sample_e.get("spread") or sample_e.get("home_spread") or 0.0)
 
         # Lesiones contextuales: minutos liberados repartidos por posicion.
@@ -584,7 +610,9 @@ def evaluate_player_props(
         injured_teammates = [
             x
             for x in inj_by_team.get(player_team, [])
-            if _canonical_key(x.get("player", "")) != pnorm and _status_weight(x.get("status", "")) > 0
+            if _canonical_key(x.get("player", "")) != pnorm
+            and _status_weight(x.get("status", "")) > 0
+            and str(x.get("status", "")).upper() != "OUT"
         ]
         injury_bump = compute_injury_bump(player_pos, injured_teammates, min_l5 or min_s)
         if injury_bump["bump"] != 1.0:
@@ -618,6 +646,11 @@ def evaluate_player_props(
 
         self_b2b_type = b2b_types.get(player_team, "b2b" if player_team in b2b_set else "none")
         opp_b2b_type = b2b_types.get(opp_team, "b2b" if opp_team in b2b_set else "none")
+        date_key = str(mkey).rsplit("_", 1)[-1]
+        date_types = b2b_by_date.get(date_key)
+        if date_types:
+            self_b2b_type = date_types.get(player_team, self_b2b_type)
+            opp_b2b_type = date_types.get(opp_team, opp_b2b_type)
         if self_b2b_type == "b2b":
             proj *= 0.955
             b2b_summary = f"⚠️ {player_team} en B2B"
@@ -629,6 +662,22 @@ def evaluate_player_props(
             b2b_summary = f"✅ Descansado (Rival {opp_team} en B2B)"
         else:
             b2b_summary = "✅ Descansado (sin B2B)"
+
+        # Tope global: ningun combo de lesiones+matchup+B2B puede mover la
+        # proyeccion mas de +/- MAX_TOTAL_ADJUSTMENT.
+        total_adjustment = proj / max(base_proj, 1e-6)
+        cap_low = 1.0 - config.MAX_TOTAL_ADJUSTMENT
+        cap_high = 1.0 + config.MAX_TOTAL_ADJUSTMENT
+        capped = False
+        raw_adjustment = total_adjustment
+        if total_adjustment < cap_low or total_adjustment > cap_high:
+            proj = base_proj * max(cap_low, min(cap_high, total_adjustment))
+            capped = True
+            warnings.append(
+                f"Ajuste total limitado a {config.MAX_TOTAL_ADJUSTMENT:.0%} "
+                f"(bruto {(total_adjustment - 1.0) * 100:+.1f}%)"
+            )
+            total_adjustment = proj / max(base_proj, 1e-6)
 
         if proj <= 0:
             for key in keys:
@@ -657,6 +706,22 @@ def evaluate_player_props(
                 continue
             p_final = blend_log_odds(p_stat, p_mkt, w_stat)
             ev = (p_final * odds) - 1.0
+            tier = classify_tier(p_final, odds, ev)
+            if not tier:
+                continue
+            forced_review = False
+            if one_sided:
+                # Una sola cara no tiene no-vig real: solo Tier C y revision.
+                if not (
+                    p_final >= config.TIER_C_MIN_PROB
+                    and config.TIER_C_MIN_ODDS <= odds <= config.TIER_C_MAX_ODDS
+                    and ev >= config.TIER_C_MIN_EV
+                ):
+                    continue
+                tier = "C"
+                forced_review = True
+            if tier == "A" and is_low_sample:
+                tier = "B"
             boot = bootstrap_edge(
                 stat_key,
                 proj,
@@ -669,12 +734,7 @@ def evaluate_player_props(
                 samples=samples,
             )
             se_edge = boot["edge_se"]
-            needs_review = bool(ev < config.K_EDGE * se_edge)
-            tier = classify_tier(p_final, odds, ev)
-            if not tier:
-                continue
-            if tier == "A" and is_low_sample:
-                tier = "B"
+            needs_review = forced_review or bool(ev < config.K_EDGE * se_edge)
             if needs_review and tier == "A":
                 tier = "B"
             candidates.append(
@@ -748,6 +808,7 @@ def evaluate_player_props(
                     "tier": tier,
                     "match_key": mkey,
                     "match_name": sample_e.get("match_name", ""),
+                    "start_time": sample_e.get("start_time", ""),
                     "bookmaker": cand["best"]["book"],
                     "market": market_es,
                     "market_code": stat_key,
@@ -760,6 +821,7 @@ def evaluate_player_props(
                     "line": line,
                     "line_label": line_label,
                     "market_style": "one_sided" if one_sided else "two_way",
+                    "one_sided_margin": config.ONE_SIDED_MARGIN if one_sided else 0.0,
                     "odds": round(odds, 2),
                     "implied_prob_pct": round(implied_prob(odds) * 100, 1),
                     "market_prob_pct": round(p_mkt * 100, 1),
@@ -797,9 +859,13 @@ def evaluate_player_props(
                     "blend": blend_info,
                     "injury_bump_pct": round((injury_bump["bump"] - 1.0) * 100, 2),
                     "matchup_adj_pct": round((matchup.get("multiplier", 1.0) - 1.0) * 100, 2),
+                    "total_adjustment_pct": round((total_adjustment - 1.0) * 100, 2),
+                    "raw_adjustment_pct": round((raw_adjustment - 1.0) * 100, 2),
+                    "adjustment_capped": capped,
                     "payout": _payout_summary(odds, stake),
                 }
             )
+            _consume_risk(risk_context, pnorm, stat_key, stake)
 
         if accepted:
             for key in keys:
@@ -819,12 +885,16 @@ def evaluate_game_markets(
     injuries: Dict[str, Any],
     bankroll_cop: float,
 ) -> List[Dict[str, Any]]:
+    if not config.ENABLE_GAME_PICKS:
+        return []
     if isinstance(b2b_info, dict):
         b2b_set = set(b2b_info.get("b2b_teams", []))
         b2b_types = b2b_info.get("team_b2b_type", {})
+        b2b_by_date = b2b_info.get("team_b2b_by_date", {})
     else:
         b2b_set = set(b2b_info or [])
         b2b_types = {}
+        b2b_by_date = {}
     inj_by_team = (injuries or {}).get("by_team", {})
 
     grouped: Dict[Tuple[str, str, str, Optional[float]], List[Dict[str, Any]]] = {}
@@ -852,8 +922,9 @@ def evaluate_game_markets(
 
         if mkt in ("moneyline", "spread") and sel in (home_abbr, away_abbr):
             opp = away_abbr if sel == home_abbr else home_abbr
-            sel_type = b2b_types.get(sel, "b2b" if sel in b2b_set else "none")
-            opp_type = b2b_types.get(opp, "b2b" if opp in b2b_set else "none")
+            date_types = b2b_by_date.get(str(mkey).rsplit("_", 1)[-1], b2b_types)
+            sel_type = date_types.get(sel, "b2b" if sel in b2b_set else "none")
+            opp_type = date_types.get(opp, "b2b" if opp in b2b_set else "none")
             if sel_type == "b2b":
                 p_adj -= 0.030
                 b2b_summary = f"⚠️ {sel} en B2B"
@@ -904,6 +975,7 @@ def evaluate_game_markets(
                 "tier": tier,
                 "match_key": mkey,
                 "match_name": best_entry["match_name"],
+                "start_time": best_entry.get("start_time", ""),
                 "bookmaker": best_entry["bookmaker"],
                 "market": mkt_label,
                 "market_code": mkt,
@@ -974,8 +1046,8 @@ def build_safe_parlays(tier_a_picks: List[Dict[str, Any]], bankroll_cop: float) 
                         "correlation_penalty": config.PARLAY_CORRELATION_PENALTY,
                         "ev_pct": round(comb_ev * 100, 2),
                         "legs": [
-                            {"match": a["match_name"], "market": a["market"], "selection": a["selection"], "odds": a["odds"]},
-                            {"match": b["match_name"], "market": b["market"], "selection": b["selection"], "odds": b["odds"]},
+                            {"match": a["match_name"], "match_key": a.get("match_key"), "start_time": a.get("start_time"), "market": a["market"], "selection": a["selection"], "odds": a["odds"]},
+                            {"match": b["match_name"], "match_key": b.get("match_key"), "start_time": b.get("start_time"), "market": b["market"], "selection": b["selection"], "odds": b["odds"]},
                         ],
                         "payout": _payout_summary(comb_odds, stake),
                     }
@@ -996,6 +1068,7 @@ def run_full_analysis(
     risk_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     funnel = Funnel()
+    started = time.perf_counter()
     prop_picks = evaluate_player_props(
         colombia_data.get("props", []),
         player_stats,
@@ -1065,6 +1138,7 @@ def run_full_analysis(
             "min_stake_cop": config.MIN_STAKE_COP,
             "k_edge": config.K_EDGE,
             "bootstrap_samples": config.BOOTSTRAP_SAMPLES,
+            "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
             "funnel": funnel_data,
             "unmatched_players": funnel_data["unmatched_players"],
             "scraper": scraper_data,

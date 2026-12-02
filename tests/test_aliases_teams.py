@@ -1,3 +1,5 @@
+import logging
+
 import pytest
 
 from utils.player_aliases import ALIAS_COUNT, canonical_player, lookup_alias, match_player
@@ -35,12 +37,21 @@ def test_match_key_includes_date():
     b = make_match_key("Lakers", "Celtics", "2026-12-02")
     assert a == "BOS_vs_LAL_2026-12-01"
     assert a != b
+    # 02:00Z del 2 dic sigue siendo 1 dic en ET.
+    assert make_match_key("Lakers", "Celtics", "2026-12-02T02:00:00Z") == "BOS_vs_LAL_2026-12-01"
 
 
 def test_normalize_date_variants():
     assert normalize_date("20261201") == "2026-12-01"
     assert normalize_date("2026-12-01T23:30:00Z") == "2026-12-01"
     assert normalize_date(None)
+
+
+def test_normalize_date_fallback_logs(caplog):
+    with caplog.at_level(logging.WARNING, logger="utils.teams"):
+        value = normalize_date("no-es-fecha")
+    assert len(value) == 10
+    assert "fecha no interpretable" in caplog.text
 
 
 def test_team_aliases():

@@ -10,7 +10,9 @@
   "betOffers": [
     {
       "id": 1,
-      "criterion": {"englishLabel": "10+ Points Scored By The Player - Including Overtime"},
+      "criterion": {
+        "englishLabel": "10+ Points Scored By The Player - Including Overtime"
+      },
       "outcomes": [
         {
           "status": "OPEN",
@@ -23,7 +25,9 @@
     },
     {
       "id": 2,
-      "criterion": {"englishLabel": "6+ Rebounds By The Player - Including Overtime"},
+      "criterion": {
+        "englishLabel": "6+ Rebounds By The Player - Including Overtime"
+      },
       "outcomes": [
         {
           "status": "OPEN",
@@ -36,7 +40,9 @@
     },
     {
       "id": 3,
-      "criterion": {"englishLabel": "25+ Points, Rebounds & Assists By The Player - Including Overtime"},
+      "criterion": {
+        "englishLabel": "25+ Points, Rebounds & Assists By The Player - Including Overtime"
+      },
       "outcomes": [
         {
           "status": "OPEN",
@@ -48,8 +54,205 @@
       ]
     },
     {
+      "id": 10,
+      "criterion": {
+        "englishLabel": "5+ Assists By The Player - Including Overtime"
+      },
+      "outcomes": [
+        {
+          "status": "OPEN",
+          "participant": "Assists Guy",
+          "line": 5000,
+          "odds": 1900,
+          "type": "OT_YES"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "criterion": {
+        "englishLabel": "6+ Points & Rebounds By The Player - Including Overtime"
+      },
+      "outcomes": [
+        {
+          "status": "OPEN",
+          "participant": "PR Guy",
+          "line": 6000,
+          "odds": 1850,
+          "type": "OT_YES"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "criterion": {
+        "englishLabel": "7+ Points & Assists By The Player - Including Overtime"
+      },
+      "outcomes": [
+        {
+          "status": "OPEN",
+          "participant": "PA Guy",
+          "line": 7000,
+          "odds": 1800,
+          "type": "OT_YES"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "criterion": {
+        "englishLabel": "8+ Rebounds & Assists By The Player - Including Overtime"
+      },
+      "outcomes": [
+        {
+          "status": "OPEN",
+          "participant": "RA Guy",
+          "line": 8000,
+          "odds": 1750,
+          "type": "OT_YES"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "criterion": {
+        "englishLabel": "3-Point Field Goals Made By The Player - Including Overtime"
+      },
+      "outcomes": [
+        {
+          "status": "OPEN",
+          "participant": "Three Guy",
+          "line": 2500,
+          "odds": 2100,
+          "type": "OT_YES"
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "criterion": {
+        "englishLabel": "Points Scored By The Player - Including Overtime"
+      },
+      "outcomes": [
+        {
+          "status": "OPEN",
+          "participant": "Plain Points",
+          "line": 24500.0,
+          "odds": 1800,
+          "type": "OT_YES"
+        }
+      ]
+    },
+    {
+      "id": 21,
+      "criterion": {
+        "englishLabel": "Rebounds By The Player - Including Overtime"
+      },
+      "outcomes": [
+        {
+          "status": "OPEN",
+          "participant": "Plain Rebounds",
+          "line": 8500.0,
+          "odds": 1900,
+          "type": "OT_YES"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "criterion": {
+        "englishLabel": "Assists By The Player - Including Overtime"
+      },
+      "outcomes": [
+        {
+          "status": "OPEN",
+          "participant": "Plain Assists",
+          "line": 6500.0,
+          "odds": 1850,
+          "type": "OT_YES"
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "criterion": {
+        "englishLabel": "3-Point Field Goals Made By The Player - Including Overtime"
+      },
+      "outcomes": [
+        {
+          "status": "OPEN",
+          "participant": "Plain Three",
+          "line": 2500.0,
+          "odds": 2050,
+          "type": "OT_YES"
+        }
+      ]
+    },
+    {
+      "id": 24,
+      "criterion": {
+        "englishLabel": "Points, Rebounds & Assists By The Player - Including Overtime"
+      },
+      "outcomes": [
+        {
+          "status": "OPEN",
+          "participant": "Plain PRA",
+          "line": 30500.0,
+          "odds": 1950,
+          "type": "OT_YES"
+        }
+      ]
+    },
+    {
+      "id": 25,
+      "criterion": {
+        "englishLabel": "Points & Rebounds By The Player - Including Overtime"
+      },
+      "outcomes": [
+        {
+          "status": "OPEN",
+          "participant": "Plain PR",
+          "line": 28500.0,
+          "odds": 1880,
+          "type": "OT_YES"
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "criterion": {
+        "englishLabel": "Points & Assists By The Player - Including Overtime"
+      },
+      "outcomes": [
+        {
+          "status": "OPEN",
+          "participant": "Plain PA",
+          "line": 27500.0,
+          "odds": 1870,
+          "type": "OT_YES"
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "criterion": {
+        "englishLabel": "Rebounds & Assists By The Player - Including Overtime"
+      },
+      "outcomes": [
+        {
+          "status": "OPEN",
+          "participant": "Plain RA",
+          "line": 12500.0,
+          "odds": 1920,
+          "type": "OT_YES"
+        }
+      ]
+    },
+    {
       "id": 4,
-      "criterion": {"englishLabel": "Moneyline - Including Overtime"},
+      "criterion": {
+        "englishLabel": "Moneyline - Including Overtime"
+      },
       "outcomes": [
         {
           "status": "OPEN",

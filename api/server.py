@@ -15,6 +15,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi import status as http_status
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -32,7 +33,6 @@ from collectors.nba_stats import (
 from collectors.odds_api_contrast import fetch_odds_api_contrast
 from models.hybrid_engine import run_full_analysis
 from storage.db import BankrollError, Database, ExposureLimitError
-from utils.teams import make_match_key
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("api.server")
@@ -68,31 +68,33 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _loopback(request: Request) -> bool:
-    host = (request.client.host if request.client else "") or ""
-    return host in ("127.0.0.1", "::1", "localhost", "testclient")
+def _snapshot_age_hours(snapshot: Optional[Dict[str, Any]]) -> Optional[float]:
+    if not snapshot or not snapshot.get("created_at"):
+        return None
+    try:
+        created = datetime.fromisoformat(str(snapshot["created_at"]).replace("Z", "+00:00"))
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        return max(0.0, (datetime.now(timezone.utc) - created).total_seconds() / 3600.0)
+    except ValueError:
+        return None
+
+
+def _snapshot_fresh(snapshot: Optional[Dict[str, Any]]) -> bool:
+    age = _snapshot_age_hours(snapshot)
+    return age is not None and age <= config.STATS_TTL_HOURS
 
 
 def verify_token(request: Request) -> None:
-    """Autentica escrituras con X-API-Token / Bearer.
-
-    Si ``API_TOKEN`` esta configurado, es obligatorio. Si esta vacio, se
-    permiten escrituras desde loopback (dashboard local) y se rechazan las
-    remotas. Asi el dashboard funciona out-of-the-box sin debilitar el API
-    cuando se expone en red.
-    """
+    """Toda escritura y /api/nba/contrast exigen API_TOKEN."""
     header = request.headers.get("X-API-Token", "")
     auth = request.headers.get("Authorization", "")
     if auth.lower().startswith("bearer "):
         header = auth[7:].strip() or header
-    if config.API_TOKEN:
-        if not header or not hmac.compare_digest(header, config.API_TOKEN):
-            raise HTTPException(status_code=http_status.HTTP_401_UNAUTHORIZED, detail="Token invalido")
-        return
-    if not config.ALLOW_LOCAL_WRITES or not _loopback(request):
+    if not config.API_TOKEN or not header or not hmac.compare_digest(header, config.API_TOKEN):
         raise HTTPException(
             status_code=http_status.HTTP_401_UNAUTHORIZED,
-            detail="API_TOKEN no configurado; escrituras remotas bloqueadas",
+            detail="API_TOKEN requerido",
         )
 
 
@@ -134,6 +136,32 @@ def _attach_spreads(colombia: Dict[str, Any]) -> Dict[str, Any]:
     return colombia
 
 
+def _blocked_analysis(reason: str, colombia: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "summary": {
+            "version": config.VERSION,
+            "blocked_reason": reason,
+            "book_counts": colombia.get("book_counts", {}),
+            "events_count": len(colombia.get("events") or {}),
+            "tier_a_count": 0,
+            "tier_b_count": 0,
+            "tier_c_count": 0,
+            "parlays_count": 0,
+            "needs_review_count": 0,
+            "funnel": {"stages": [], "reasons": [], "top_reason": None, "unmatched_players": []},
+            "unmatched_players": [],
+            "scraper": colombia.get("scraper_stats", {}),
+            "scraper_stage": {},
+        },
+        "funnel": {"stages": [], "reasons": [], "top_reason": None, "unmatched_players": []},
+        "unmatched_players": [],
+        "tier_a": [],
+        "tier_b": [],
+        "tier_c": [],
+        "parlays": [],
+    }
+
+
 def perform_refresh(refresh_stats: bool = False) -> Dict[str, Any]:
     """Refresco completo. El lock impide ejecuciones concurrentes."""
     if not _refresh_lock.acquire(blocking=False):
@@ -142,6 +170,7 @@ def perform_refresh(refresh_stats: bool = False) -> Dict[str, Any]:
         {"running": True, "started_at": _now_iso(), "finished_at": None, "last_error": None}
     )
     _set_progress(2, "scraping", "Consultando BetPlay, Rushbet, Stake y Betano")
+    started = datetime.now(timezone.utc)
     try:
         logger.info("Iniciando refresco v3.2 (stats=%s)...", refresh_stats)
         colombia = fetch_all_colombia(include_props=True)
@@ -151,56 +180,93 @@ def perform_refresh(refresh_stats: bool = False) -> Dict[str, Any]:
         cached_pstats = db.get_latest_snapshot("player_stats")
         cached_tmetrics = db.get_latest_snapshot("team_metrics")
         cached_std = db.get_latest_snapshot("player_std")
+        block_reason = ""
+        team_metrics: Dict[str, Dict[str, float]] = {}
 
-        if refresh_stats or not cached_pstats:
+        if refresh_stats or not _snapshot_fresh(cached_pstats):
             player_stats = fetch_player_baselines()
             if player_stats:
                 db.save_snapshot("player_stats", player_stats)
+            else:
+                block_reason = "player_stats vencido y descarga vacia/fallida"
+                player_stats = {}
         else:
             player_stats = cached_pstats["data"]
         _set_progress(55, "std", "Calculando varianza empirica y shrinkage")
 
-        if refresh_stats or not cached_tmetrics:
+        if refresh_stats or not _snapshot_fresh(cached_tmetrics):
             team_metrics = fetch_team_advanced_metrics()
             if team_metrics:
                 db.save_snapshot("team_metrics", team_metrics)
+            elif not block_reason:
+                block_reason = "team_metrics vencido y descarga vacia/fallida"
+                team_metrics = {}
         else:
             team_metrics = cached_tmetrics["data"]
 
-        if refresh_stats or not cached_std:
-            positions = fetch_player_positions(player_stats)
-            player_std = build_player_std_snapshot(player_stats, positions)
-            db.save_snapshot("player_std", player_std)
+        if refresh_stats or not _snapshot_fresh(cached_std):
+            if player_stats:
+                cached_positions = db.get_player_positions()
+                positions = fetch_player_positions(player_stats, cached_positions=cached_positions)
+                db.upsert_player_positions(positions)
+                missing_positions = [k for k in player_stats if k not in positions]
+                logger.info(
+                    "[NBAStats] posiciones tras refresh: %s/%s, faltan %s",
+                    len(player_stats) - len(missing_positions),
+                    len(player_stats),
+                    len(missing_positions),
+                )
+                player_std = build_player_std_snapshot(player_stats, positions)
+                if player_std:
+                    db.save_snapshot("player_std", player_std)
+                elif not block_reason:
+                    block_reason = "player_std vacio"
+                    player_std = {}
+            else:
+                player_std = {}
         else:
             player_std = cached_std["data"]
         _set_progress(70, "context", "Consultando lesiones y Back-to-Back")
 
         injuries = fetch_nba_injuries(player_stats=player_stats)
-        b2b = fetch_back_to_back_teams()
+        event_dates = sorted({str(k).rsplit("_", 1)[-1] for k in (colombia.get("events") or {})})
+        b2b = fetch_back_to_back_teams(event_dates or None)
+        if injuries.get("error") and not block_reason:
+            block_reason = f"lesiones: {injuries['error']}"
+        if b2b.get("error") and not block_reason:
+            block_reason = f"b2b: {b2b['error']}"
         _set_progress(82, "analysis", "Calculando edge, tiers y embudo")
 
         db.record_odds_batch(colombia.get("markets", []))
         db.record_odds_batch(_props_to_odds_rows(colombia))
+        purged = db.purge_old_odds(config.ODDS_HISTORY_DAYS)
+        if purged:
+            logger.info("[DB] odds_history retenidas: %s filas eliminadas (>%s dias)", purged, config.ODDS_HISTORY_DAYS)
 
         bankroll = db.get_bankroll()
-        analysis = run_full_analysis(
-            colombia_data=colombia,
-            player_stats=player_stats,
-            team_metrics=team_metrics,
-            injuries=injuries,
-            b2b_info=b2b,
-            bankroll_cop=bankroll["current_cop"],
-            player_std=player_std,
-            risk_context={
-                "daily_exposure_cop": bankroll.get("daily_exposure_cop", 0),
-                "pending_cop": bankroll.get("in_play_cop", 0),
-                "initial_cop": bankroll.get("initial_cop", 0),
-                "current_cop": bankroll.get("current_cop", 0),
-                "player_exposure": bankroll.get("player_exposure", {}),
-                "market_exposure": bankroll.get("market_exposure", {}),
-            },
-        )
+        if block_reason:
+            analysis = _blocked_analysis(block_reason, colombia)
+            logger.error("[Refresh] bloqueado: %s", block_reason)
+        else:
+            analysis = run_full_analysis(
+                colombia_data=colombia,
+                player_stats=player_stats,
+                team_metrics=team_metrics,
+                injuries=injuries,
+                b2b_info=b2b,
+                bankroll_cop=float(bankroll["current_cop"]) + float(bankroll.get("in_play_cop") or 0.0),
+                player_std=player_std,
+                risk_context={
+                    "daily_exposure_cop": bankroll.get("daily_exposure_cop", 0),
+                    "pending_cop": bankroll.get("in_play_cop", 0),
+                    "initial_cop": bankroll.get("initial_cop", 0),
+                    "current_cop": bankroll.get("current_cop", 0),
+                    "player_exposure": bankroll.get("player_exposure", {}),
+                    "market_exposure": bankroll.get("market_exposure", {}),
+                },
+            )
         analysis["summary"]["book_errors"] = colombia.get("errors", {})
+        analysis["summary"]["refresh_seconds"] = round((datetime.now(timezone.utc) - started).total_seconds(), 2)
         _set_progress(94, "saving", "Guardando snapshots")
 
         db.save_snapshot("colombia_raw", colombia)
@@ -239,7 +305,17 @@ def _background_refresh(refresh_stats: bool) -> None:
 def _parse_start(value: Any) -> Optional[datetime]:
     if not value:
         return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        ts = float(value)
+        if ts > 10_000_000_000:
+            ts /= 1000.0
+        try:
+            return datetime.fromtimestamp(ts, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     text = str(value).strip().replace("Z", "+00:00")
+    if text.isdigit() and len(text) >= 10:
+        return _parse_start(float(text))
     try:
         dt = datetime.fromisoformat(text)
     except ValueError:
@@ -249,29 +325,43 @@ def _parse_start(value: Any) -> Optional[datetime]:
     return dt
 
 
+def _due_match_keys(snapshot: Optional[Dict[str, Any]], now: Optional[datetime] = None) -> set[str]:
+    if not snapshot:
+        return set()
+    now = now or datetime.now(timezone.utc)
+    due: set[str] = set()
+    for mkey, ev in (snapshot.get("data", {}).get("events") or {}).items():
+        start = _parse_start(ev.get("start_time"))
+        if not start:
+            continue
+        seconds = (start - now).total_seconds()
+        if 0 <= seconds <= config.CLOSING_LOOKAHEAD_MIN * 60:
+            due.add(mkey)
+    return due
+
+
 async def _closing_scheduler() -> None:
-    """Detecta partidos a <5 min y captura cierre en thread aparte."""
+    """Captura cierre una vez por partido/dia y solo para partidos proximos."""
+    captured: set[tuple[str, str]] = set()
     while True:
         try:
             snap = db.get_latest_snapshot("colombia_raw")
-            if snap:
-                now = datetime.now(timezone.utc)
-                due = set()
-                for mkey, ev in (snap["data"].get("events") or {}).items():
-                    start = _parse_start(ev.get("start_time"))
-                    if not start:
-                        continue
-                    seconds = (start - now).total_seconds()
-                    if 0 <= seconds <= config.CLOSING_LOOKAHEAD_MIN * 60:
-                        due.add(mkey)
-                if due:
-                    logger.info("[CLV] Capturando cierre para %s partidos", len(due))
-                    data = await asyncio.to_thread(fetch_all_colombia, True)
-                    rows: list[Dict[str, Any]] = []
-                    for mkey in due:
-                        rows.extend(capture_closing_lines(mkey, colombia_data=data))
-                    saved = await asyncio.to_thread(db.save_closing_lines, rows)
-                    logger.info("[CLV] Closing lines guardadas: %s", saved)
+            due = _due_match_keys(snap)
+            due = {
+                mkey
+                for mkey in due
+                if (str(mkey).rsplit("_", 1)[-1], mkey) not in captured
+            }
+            if due:
+                logger.info("[CLV] Capturando cierre para %s partidos", len(due))
+                data = await asyncio.to_thread(fetch_all_colombia, True, due)
+                rows: list[Dict[str, Any]] = []
+                for mkey in due:
+                    rows.extend(capture_closing_lines(mkey, colombia_data=data))
+                saved = await asyncio.to_thread(db.save_closing_lines, rows)
+                for mkey in due:
+                    captured.add((str(mkey).rsplit("_", 1)[-1], mkey))
+                logger.info("[CLV] Closing lines guardadas: %s", saved)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -279,16 +369,35 @@ async def _closing_scheduler() -> None:
         await asyncio.sleep(config.CLOSING_POLL_SECONDS)
 
 
+async def _auto_refresh_scheduler() -> None:
+    if not config.AUTO_REFRESH:
+        return
+    while True:
+        try:
+            await asyncio.sleep(max(60, config.REFRESH_INTERVAL_MIN * 60))
+            if _refresh_lock.locked():
+                continue
+            logger.info("[AUTO] refresh programado cada %s min", config.REFRESH_INTERVAL_MIN)
+            await asyncio.to_thread(perform_refresh, False)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[AUTO] refresh fallo")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    task = None
+    tasks = []
     if config.ENABLE_CLOSING_SCHEDULER:
-        task = asyncio.create_task(_closing_scheduler())
+        tasks.append(asyncio.create_task(_closing_scheduler()))
+    if config.AUTO_REFRESH:
+        tasks.append(asyncio.create_task(_auto_refresh_scheduler()))
     try:
         yield
     finally:
-        if task:
+        for task in tasks:
             task.cancel()
+        for task in tasks:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
@@ -300,6 +409,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 os.makedirs(STATIC_DIR, exist_ok=True)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=config.ALLOWED_HOSTS)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -367,7 +477,7 @@ def _require_snapshot(kind: str) -> Dict[str, Any]:
 
 
 @app.get("/api/nba/contrast")
-def api_contrast():
+def api_contrast(_: None = Depends(verify_token)):
     snap = _require_snapshot("colombia_raw")
     return fetch_odds_api_contrast(snap["data"].get("markets", []))
 
@@ -464,12 +574,60 @@ def api_b2b():
     return {"updated_at": snap["created_at"], **snap["data"]}
 
 
+def _pick_is_current(pick: Dict[str, Any], now: datetime) -> bool:
+    start = _parse_start((pick or {}).get("start_time"))
+    return bool(start and start > now)
+
+
 @app.get("/api/nba/picks")
 def api_picks():
     snap = _require_snapshot("picks")
     payload = {"updated_at": snap["created_at"], **snap["data"]}
     summary = payload.get("summary") or {}
     payload.setdefault("unmatched_players", summary.get("unmatched_players", []))
+    now = datetime.now(timezone.utc)
+    age = _snapshot_age_hours(snap)
+    age_min = age * 60 if age is not None else None
+    tiers = ("tier_a", "tier_b", "tier_c")
+    for key in tiers:
+        payload.setdefault(key, [])
+    payload.setdefault("parlays", [])
+    has_picks = any(payload.get(t) for t in tiers) or bool(payload.get("parlays"))
+    stale_reason = ""
+
+    if age_min is None or age_min > config.PICKS_MAX_AGE_MIN:
+        stale_reason = f"snapshot con mas de {config.PICKS_MAX_AGE_MIN} min"
+        for key in tiers:
+            payload[key] = []
+        payload["parlays"] = []
+    else:
+        filtered: Dict[str, list] = {}
+        for key in tiers:
+            filtered[key] = [
+                p for p in (payload.get(key) or [])
+                if _pick_is_current(p, now)
+            ]
+        payload.update(filtered)
+        payload["parlays"] = [
+            par for par in (payload.get("parlays") or [])
+            if par.get("legs") and all(_pick_is_current(leg, now) for leg in par["legs"])
+        ]
+        if has_picks and not any(payload.get(t) for t in tiers) and not payload["parlays"]:
+            stale_reason = "todos los picks son de partidos iniciados o sin start_time valido"
+
+    if stale_reason:
+        payload["stale"] = True
+        payload["stale_reason"] = stale_reason
+    else:
+        payload["stale"] = False
+        payload["stale_reason"] = ""
+    if summary:
+        summary["tier_a_count"] = len(payload.get("tier_a") or [])
+        summary["tier_b_count"] = len(payload.get("tier_b") or [])
+        summary["tier_c_count"] = len(payload.get("tier_c") or [])
+        summary["parlays_count"] = len(payload.get("parlays") or [])
+        summary["stale"] = payload["stale"]
+        summary["stale_reason"] = stale_reason
     return payload
 
 
