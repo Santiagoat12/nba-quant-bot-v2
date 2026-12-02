@@ -69,13 +69,14 @@ def _props(player="LeBron James", line=24.5):
     ]
 
 
-def _analysis(props=None, risk_context=None):
+def _analysis(props=None, risk_context=None, scraper_stats=None):
     return run_full_analysis(
         {
             "events": {"BOS_vs_LAL_2026-12-02": {"match_key": "BOS_vs_LAL_2026-12-02"}},
             "markets": [],
             "props": props if props is not None else _props(),
             "book_counts": {"BetPlay": 2, "Rushbet": 2},
+            "scraper_stats": scraper_stats or {},
         },
         _stats(),
         {"BOS": {"pace": 100.0, "def_rtg": 114.0}},
@@ -160,3 +161,22 @@ def test_funnel_with_zero_props_is_explicit():
     assert funnel["raw_entries"] == 0
     assert funnel["top_reason"] is None
     assert analysis["summary"]["unmatched_players"] == []
+
+
+def test_scraper_stage_is_aggregated_in_summary():
+    analysis = _analysis(
+        scraper_stats={
+            "BetPlay": {
+                "prop_betoffers": 10,
+                "props": 8,
+                "one_sided": 8,
+                "live_props": 2,
+                "reasons": {"status_not_open": 2, "not_fresh": 1},
+            }
+        }
+    )
+    stage = analysis["summary"]["scraper_stage"]
+    assert stage["label"] == "Props descartados en scraper"
+    assert stage["prop_betoffers"] == 10
+    assert stage["discarded"] == 3
+    assert stage["reasons"]["status_not_open"] == 2

@@ -51,6 +51,41 @@ KAMBI_PROP_LABELS = {
     "rebounds & assists by the player - including overtime": "player_ra",
 }
 
+# Kambi cambio el formato de player props: ahora el umbral viene en el
+# criterion ("10+ Points Scored By The Player...") y los outcomes son
+# Yes/No (OT_YES/OT_NO) en vez de Over/Under. Estos patrones cubren ambos
+# formatos y se evalúan de combinados a simples para no confundir PRA con P.
+KAMBI_PROP_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"points?,?\s*rebounds?\s*(?:&|and|\+)\s*assists?\s+by\s+the\s+player"), "player_pra"),
+    (re.compile(r"points?\s*(?:&|and|\+)\s*rebounds?\s+by\s+the\s+player"), "player_pr"),
+    (re.compile(r"points?\s*(?:&|and|\+)\s*assists?\s+by\s+the\s+player"), "player_pa"),
+    (re.compile(r"rebounds?\s*(?:&|and|\+)\s*assists?\s+by\s+the\s+player"), "player_ra"),
+    (re.compile(r"three[- ]point field goals? made by the player"), "player_threes"),
+    (re.compile(r"points? scored by the player"), "player_points"),
+    (re.compile(r"rebounds? by the player"), "player_rebounds"),
+    (re.compile(r"assists? by the player"), "player_assists"),
+)
+
+KAMBI_THRESHOLD_RE = re.compile(r"^\s*(\d+)\s*\+\s*")
+
+
+def kambi_prop_stat(label: str) -> Optional[str]:
+    """Mapea el criterion actual o historico de Kambi a stat_key."""
+    low = (label or "").strip().lower()
+    if not low:
+        return None
+    if low in KAMBI_PROP_LABELS:
+        return KAMBI_PROP_LABELS[low]
+    for pattern, stat_key in KAMBI_PROP_PATTERNS:
+        if pattern.search(low):
+            return stat_key
+    return None
+
+
+def _kambi_threshold(label: str) -> Optional[int]:
+    match = KAMBI_THRESHOLD_RE.match(label or "")
+    return int(match.group(1)) if match else None
+
 STAKE_BASE = "https://stake.com.co"
 STAKE_JSON_CANDIDATES = (
     f"{STAKE_BASE}/_api/sports/basketball/usa/nba",
@@ -125,8 +160,94 @@ def _save_debug_html(prefix: str, html: str) -> str:
 # ---------------------------------------------------------------------------
 # Kambi (BetPlay / Rushbet)
 # ---------------------------------------------------------------------------
-def fetch_kambi_operator(book_name: str, include_props: bool = True, max_prop_events: int = 12) -> Dict[str, Any]:
+def _new_kambi_diag() -> Dict[str, Any]:
+    return {
+        "betoffers": 0,
+        "prop_betoffers": 0,
+        "prop_outcomes": 0,
+        "props": 0,
+        "live_props": 0,
+        "one_sided": 0,
+        "reasons": {},
+        "events": {},
+    }
+
+
+def _event_diag(diag: Dict[str, Any], mkey: str, name: str) -> Dict[str, Any]:
+    return diag["events"].setdefault(
+        mkey,
+        {"event": name, "betoffers": 0, "prop_betoffers": 0, "props": 0, "reasons": {}},
+    )
+
+
+def _bump(diag: Dict[str, Any], key: str, mkey: str, name: str) -> None:
+    diag[key] = int(diag.get(key, 0)) + 1
+    ev = _event_diag(diag, mkey, name)
+    if key in ("betoffers", "prop_betoffers", "props", "prop_outcomes", "one_sided"):
+        ev[key] = int(ev.get(key, 0)) + 1
+
+
+def _drop(diag: Dict[str, Any], reason: str, mkey: str, name: str) -> None:
+    diag["reasons"][reason] = int(diag["reasons"].get(reason, 0)) + 1
+    ev = _event_diag(diag, mkey, name)
+    ev["reasons"][reason] = int(ev["reasons"].get(reason, 0)) + 1
+
+
+def _merge_kambi_diag(total: Dict[str, Any], part: Dict[str, Any]) -> None:
+    for key in ("betoffers", "prop_betoffers", "prop_outcomes", "props", "live_props", "one_sided"):
+        total[key] = int(total.get(key, 0)) + int(part.get(key, 0))
+    for reason, count in (part.get("reasons") or {}).items():
+        total["reasons"][reason] = int(total["reasons"].get(reason, 0)) + int(count)
+    for mkey, ev in (part.get("events") or {}).items():
+        target = total["events"].setdefault(
+            mkey, {"event": ev.get("event"), "betoffers": 0, "prop_betoffers": 0, "props": 0, "reasons": {}}
+        )
+        for key in ("betoffers", "prop_betoffers", "props", "prop_outcomes", "one_sided"):
+            target[key] = int(target.get(key, 0)) + int(ev.get(key, 0))
+        for reason, count in (ev.get("reasons") or {}).items():
+            target["reasons"][reason] = int(target["reasons"].get(reason, 0)) + int(count)
+
+
+def _kambi_public_diag(diag: Dict[str, Any]) -> Dict[str, Any]:
+    reasons = dict(sorted((diag.get("reasons") or {}).items(), key=lambda kv: -kv[1]))
+    events = {}
+    for mkey, ev in (diag.get("events") or {}).items():
+        events[mkey] = {
+            **ev,
+            "reasons": dict(sorted((ev.get("reasons") or {}).items(), key=lambda kv: -kv[1])),
+        }
+    return {
+        "betoffers": int(diag.get("betoffers", 0)),
+        "prop_betoffers": int(diag.get("prop_betoffers", 0)),
+        "prop_outcomes": int(diag.get("prop_outcomes", 0)),
+        "props": int(diag.get("props", 0)),
+        "live_props": int(diag.get("live_props", 0)),
+        "one_sided": int(diag.get("one_sided", 0)),
+        "reasons": reasons,
+        "events": events,
+    }
+
+
+def _save_debug_json(prefix: str, payload: Any) -> str:
+    os.makedirs(config.DEBUG_HTML_DIR, exist_ok=True)
+    path = os.path.join(config.DEBUG_HTML_DIR, f"{prefix}.json")
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        return path
+    except OSError as exc:
+        logger.warning("[Kambi] no pude guardar muestra JSON: %s", exc)
+        return ""
+
+
+def fetch_kambi_operator(
+    book_name: str,
+    include_props: bool = True,
+    max_prop_events: Optional[int] = None,
+) -> Dict[str, Any]:
     operator_id, referer = KAMBI_OPERATORS[book_name]
+    if max_prop_events is None:
+        max_prop_events = config.KAMBI_MAX_PROP_EVENTS
     list_url = (
         f"https://us.offering-api.kambicdn.com/offering/v2018/{operator_id}"
         "/listView/basketball/nba/all/all/matches.json"
@@ -136,6 +257,7 @@ def fetch_kambi_operator(book_name: str, include_props: bool = True, max_prop_ev
     props: List[Dict[str, Any]] = []
     events_meta: Dict[str, Dict[str, Any]] = {}
     captured_at = _now_iso()
+    diag = _new_kambi_diag()
 
     try:
         payload = http_get_json(
@@ -152,7 +274,13 @@ def fetch_kambi_operator(book_name: str, include_props: bool = True, max_prop_ev
             exc.body_len,
             list_url,
         )
-        return {"events": events_meta, "markets": markets, "props": props, "error": str(exc)}
+        return {
+            "events": events_meta,
+            "markets": markets,
+            "props": props,
+            "error": str(exc),
+            "scraper_stats": _kambi_public_diag(diag),
+        }
 
     event_ids_for_props: List[Tuple[int, str]] = []
     for item in payload.get("events", []):
@@ -184,9 +312,19 @@ def fetch_kambi_operator(book_name: str, include_props: bool = True, max_prop_ev
             "sport": "NBA",
             "bookmaker": book_name,
         }
+        _event_diag(diag, mkey, ev_name)
 
         for bo in item.get("betOffers", []):
-            _parse_kambi_betoffer(bo, book_name, mkey, events_meta[mkey], markets, props, captured_at)
+            _parse_kambi_betoffer(
+                bo,
+                book_name,
+                mkey,
+                events_meta[mkey],
+                markets,
+                props,
+                captured_at,
+                diag=diag,
+            )
 
         if include_props and ev_id:
             event_ids_for_props.append((ev_id, mkey))
@@ -195,16 +333,24 @@ def fetch_kambi_operator(book_name: str, include_props: bool = True, max_prop_ev
         logger.error("[%s] listView devolvio 0 eventos (status=%s)", book_name, 200)
 
     if include_props and event_ids_for_props:
-        event_ids_for_props.sort(key=lambda x: events_meta[x[1]]["is_live"])
+        # No priorizar solamente no-live: los props pueden existir en eventos
+        # live. El limite es configurable (50 por defecto).
+        event_ids_for_props.sort(
+            key=lambda x: (events_meta[x[1]]["is_live"], events_meta[x[1]].get("start_time", ""))
+        )
         subset = event_ids_for_props[:max_prop_events]
         logger.info(
-            "[%s] solicitando props de %s eventos (de %s)",
+            "[%s] solicitando props de %s eventos (de %s, max=%s)",
             book_name,
             len(subset),
             len(event_ids_for_props),
+            max_prop_events,
         )
 
-        def _fetch_detail(ev_tuple: Tuple[int, str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        sample_path = ""
+        def _fetch_detail(
+            ev_tuple: Tuple[int, str],
+        ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any], Any, int]:
             ev_id, mkey = ev_tuple
             detail_url = (
                 f"https://us.offering-api.kambicdn.com/offering/v2018/{operator_id}"
@@ -212,6 +358,8 @@ def fetch_kambi_operator(book_name: str, include_props: bool = True, max_prop_ev
             )
             local_m: List[Dict[str, Any]] = []
             local_p: List[Dict[str, Any]] = []
+            local_diag = _new_kambi_diag()
+            detail = None
             try:
                 detail = http_get_json(
                     detail_url,
@@ -221,9 +369,17 @@ def fetch_kambi_operator(book_name: str, include_props: bool = True, max_prop_ev
                 ).data
                 for bo in detail.get("betOffers", []):
                     _parse_kambi_betoffer(
-                        bo, book_name, mkey, events_meta[mkey], local_m, local_p, captured_at
+                        bo,
+                        book_name,
+                        mkey,
+                        events_meta[mkey],
+                        local_m,
+                        local_p,
+                        captured_at,
+                        diag=local_diag,
                     )
             except ScraperError as exc:
+                _drop(local_diag, "detail_error", mkey, events_meta[mkey]["match_name"])
                 logger.warning(
                     "[%s] detalle evento %s fallo status=%s len=%s",
                     book_name,
@@ -232,22 +388,31 @@ def fetch_kambi_operator(book_name: str, include_props: bool = True, max_prop_ev
                     exc.body_len,
                 )
             except Exception as exc:
+                _drop(local_diag, "detail_error", mkey, events_meta[mkey]["match_name"])
                 logger.warning("[%s] detalle evento %s error: %s", book_name, ev_id, exc)
-            return local_m, local_p
+            return local_m, local_p, local_diag, detail, ev_id
 
         with ThreadPoolExecutor(max_workers=config.KAMBI_DETAIL_WORKERS) as ex:
             futs = [ex.submit(_fetch_detail, t) for t in subset]
             for fut in as_completed(futs):
-                lm, lp = fut.result()
+                lm, lp, local_diag, detail, ev_id = fut.result()
+                _merge_kambi_diag(diag, local_diag)
                 markets.extend(lm)
                 props.extend(lp)
+                if not sample_path and lp and detail and config.KAMBI_DEBUG_SAMPLE:
+                    sample_path = _save_debug_json(f"kambi_betoffer_{ev_id}", detail)
+                    if sample_path:
+                        logger.info("[%s] muestra Kambi guardada en %s", book_name, sample_path)
 
+    public = _kambi_public_diag(diag)
+    public["sample_json"] = sample_path if include_props and event_ids_for_props else ""
     if include_props and not props:
         logger.error(
-            "[%s] 0 props de jugador en los eventos consultados (detail=%s). "
-            "Puede ser horario sin player props; el dashboard mostrara el embudo captured=0.",
+            "[%s] 0 props de jugador: prop_betoffers=%s outcomes=%s motivos=%s",
             book_name,
-            len(event_ids_for_props),
+            public["prop_betoffers"],
+            public["prop_outcomes"],
+            public["reasons"],
         )
 
     return {
@@ -255,6 +420,7 @@ def fetch_kambi_operator(book_name: str, include_props: bool = True, max_prop_ev
         "markets": markets,
         "props": props,
         "captured_at": captured_at,
+        "scraper_stats": public,
     }
 
 
@@ -266,124 +432,86 @@ def _parse_kambi_betoffer(
     markets_out: List[Dict[str, Any]],
     props_out: List[Dict[str, Any]],
     captured_at: Optional[str] = None,
+    diag: Optional[Dict[str, Any]] = None,
 ) -> None:
+    diag = diag if diag is not None else _new_kambi_diag()
     crit = bo.get("criterion", {}) or {}
     eng = (crit.get("englishLabel") or "").strip()
     eng_low = eng.lower()
     outcomes = bo.get("outcomes", []) or []
-    if not outcomes:
-        return
     captured_at = captured_at or _now_iso()
     offer_ts = bo.get("updatedAt") or bo.get("timestamp")
+    event_name = ev_info.get("match_name", mkey)
+    _bump(diag, "betoffers", mkey, event_name)
+    if not outcomes:
+        _drop(diag, "no_outcomes", mkey, event_name)
+        return
 
     def _fresh(o: Dict[str, Any]) -> bool:
         return _is_fresh(o.get("timestamp"), o.get("updatedAt"), offer_ts)
 
-    if eng_low in KAMBI_PROP_LABELS:
-        stat_key = KAMBI_PROP_LABELS[eng_low]
-        grouped: Dict[Tuple[str, float], Dict[str, Any]] = {}
-        for o in outcomes:
-            if o.get("status") != "OPEN" or not _fresh(o):
-                continue
-            player = (o.get("participant") or "").strip()
-            raw_line = o.get("line")
-            raw_odds = o.get("odds")
-            otype = o.get("type", "")
-            if not player or raw_line is None or not raw_odds:
-                continue
-            line = round(float(raw_line) / 1000.0, 2)
-            odds = round(float(raw_odds) / 1000.0, 3)
-            rec = grouped.setdefault(
-                (player, line),
-                {
-                    "match_key": mkey,
-                    "match_name": ev_info["match_name"],
-                    "home_abbr": ev_info["home_abbr"],
-                    "away_abbr": ev_info["away_abbr"],
-                    "is_live": ev_info["is_live"],
-                    "bookmaker": book_name,
-                    "player": player,
-                    "canonical_player": canonical_player(player),
-                    "market": stat_key,
-                    "line": line,
-                    "over_odds": None,
-                    "under_odds": None,
-                    "captured_at": captured_at,
-                },
-            )
-            if otype == "OT_OVER":
-                rec["over_odds"] = odds
-            elif otype == "OT_UNDER":
-                rec["under_odds"] = odds
-        for rec in grouped.values():
-            if rec["over_odds"] or rec["under_odds"]:
-                props_out.append(rec)
-        return
-
+    # Mercados de partido: se conservan para book_counts, dashboard y
+    # evaluacion de game markets.
     if eng_low == "moneyline - including overtime":
         for o in outcomes:
             if o.get("status") != "OPEN" or not o.get("odds") or not _fresh(o):
                 continue
-            team = o.get("participant") or o.get("label") or ""
-            abbr = team_to_abbr(team)
-            if not abbr:
-                continue
-            markets_out.append(
-                {
-                    "match_key": mkey,
-                    "match_name": ev_info["match_name"],
-                    "home_abbr": ev_info["home_abbr"],
-                    "away_abbr": ev_info["away_abbr"],
-                    "is_live": ev_info["is_live"],
-                    "bookmaker": book_name,
-                    "market": "moneyline",
-                    "selection": abbr,
-                    "line": None,
-                    "odds": round(float(o["odds"]) / 1000.0, 3),
-                    "provider_prob": None,
-                    "captured_at": captured_at,
-                }
-            )
+            abbr = team_to_abbr(o.get("participant") or o.get("label") or "")
+            if abbr:
+                markets_out.append(
+                    {
+                        "match_key": mkey,
+                        "match_name": event_name,
+                        "home_abbr": ev_info["home_abbr"],
+                        "away_abbr": ev_info["away_abbr"],
+                        "is_live": ev_info["is_live"],
+                        "bookmaker": book_name,
+                        "market": "moneyline",
+                        "selection": abbr,
+                        "line": None,
+                        "odds": round(float(o["odds"]) / 1000.0, 3),
+                        "provider_prob": None,
+                        "captured_at": captured_at,
+                    }
+                )
         return
 
     if eng_low == "point spread - including overtime":
         for o in outcomes:
             if o.get("status") != "OPEN" or not o.get("odds") or o.get("line") is None or not _fresh(o):
                 continue
-            team = o.get("participant") or o.get("label") or ""
-            abbr = team_to_abbr(team)
-            if not abbr:
-                continue
-            markets_out.append(
-                {
-                    "match_key": mkey,
-                    "match_name": ev_info["match_name"],
-                    "home_abbr": ev_info["home_abbr"],
-                    "away_abbr": ev_info["away_abbr"],
-                    "is_live": ev_info["is_live"],
-                    "bookmaker": book_name,
-                    "market": "spread",
-                    "selection": abbr,
-                    "line": round(float(o["line"]) / 1000.0, 2),
-                    "odds": round(float(o["odds"]) / 1000.0, 3),
-                    "provider_prob": None,
-                    "captured_at": captured_at,
-                }
-            )
+            abbr = team_to_abbr(o.get("participant") or o.get("label") or "")
+            if abbr:
+                markets_out.append(
+                    {
+                        "match_key": mkey,
+                        "match_name": event_name,
+                        "home_abbr": ev_info["home_abbr"],
+                        "away_abbr": ev_info["away_abbr"],
+                        "is_live": ev_info["is_live"],
+                        "bookmaker": book_name,
+                        "market": "spread",
+                        "selection": abbr,
+                        "line": round(float(o["line"]) / 1000.0, 2),
+                        "odds": round(float(o["odds"]) / 1000.0, 3),
+                        "provider_prob": None,
+                        "captured_at": captured_at,
+                    }
+                )
         return
 
     if eng_low == "total points - including overtime":
         for o in outcomes:
             if o.get("status") != "OPEN" or not o.get("odds") or o.get("line") is None or not _fresh(o):
                 continue
-            otype = o.get("type", "")
+            otype = (o.get("type") or "").upper()
             side = "Over" if otype == "OT_OVER" else ("Under" if otype == "OT_UNDER" else "")
             if not side:
                 continue
             markets_out.append(
                 {
                     "match_key": mkey,
-                    "match_name": ev_info["match_name"],
+                    "match_name": event_name,
                     "home_abbr": ev_info["home_abbr"],
                     "away_abbr": ev_info["away_abbr"],
                     "is_live": ev_info["is_live"],
@@ -397,6 +525,87 @@ def _parse_kambi_betoffer(
                 }
             )
 
+    stat_key = kambi_prop_stat(eng_low)
+    if not stat_key:
+        # No es player prop (moneyline, spread, total, etc.).
+        return
+
+    _bump(diag, "prop_betoffers", mkey, event_name)
+    threshold = _kambi_threshold(eng)
+    grouped: Dict[Tuple[str, float], Dict[str, Any]] = {}
+
+    for o in outcomes:
+        _bump(diag, "prop_outcomes", mkey, event_name)
+        if o.get("status") != "OPEN":
+            _drop(diag, "status_not_open", mkey, event_name)
+            continue
+        if not _is_fresh(o.get("timestamp"), o.get("updatedAt"), offer_ts):
+            _drop(diag, "not_fresh", mkey, event_name)
+            continue
+        player = (o.get("participant") or "").strip()
+        if not player:
+            _drop(diag, "missing_player", mkey, event_name)
+            continue
+        otype = (o.get("type") or "").upper()
+        if otype in ("OT_OVER", "OT_YES"):
+            side = "over"
+        elif otype in ("OT_UNDER", "OT_NO"):
+            side = "under"
+        else:
+            _drop(diag, "unknown_outcome_type", mkey, event_name)
+            continue
+        raw_odds = o.get("odds")
+        if not raw_odds:
+            _drop(diag, "missing_odds", mkey, event_name)
+            continue
+        if threshold is not None:
+            # "10+" significa P(X >= 10), equivalente a linea 9.5.
+            line = round(float(threshold) - 0.5, 2)
+            line_label = f"{threshold}+"
+        else:
+            raw_line = o.get("line")
+            if raw_line is None:
+                _drop(diag, "invalid_line", mkey, event_name)
+                continue
+            line = round(float(raw_line) / 1000.0, 2)
+            line_label = f"{line:g}"
+        odds = round(float(raw_odds) / 1000.0, 3)
+        rec = grouped.setdefault(
+            (player, line),
+            {
+                "match_key": mkey,
+                "match_name": event_name,
+                "home_abbr": ev_info["home_abbr"],
+                "away_abbr": ev_info["away_abbr"],
+                "is_live": ev_info["is_live"],
+                "bookmaker": book_name,
+                "player": player,
+                "canonical_player": canonical_player(player),
+                "market": stat_key,
+                "line": line,
+                "line_label": line_label,
+                "over_odds": None,
+                "under_odds": None,
+                "captured_at": captured_at,
+                "source_format": "threshold_yes_no" if threshold is not None else "over_under",
+            },
+        )
+        if side == "over":
+            rec["over_odds"] = odds
+        else:
+            rec["under_odds"] = odds
+
+    for rec in grouped.values():
+        if not rec["over_odds"] or not rec["under_odds"]:
+            diag["one_sided"] = int(diag.get("one_sided", 0)) + 1
+            _event_diag(diag, mkey, event_name)["one_sided"] = (
+                int(_event_diag(diag, mkey, event_name).get("one_sided", 0)) + 1
+            )
+        if rec["over_odds"] or rec["under_odds"]:
+            _bump(diag, "props", mkey, event_name)
+            if rec["is_live"]:
+                diag["live_props"] += 1
+            props_out.append(rec)
 
 # ---------------------------------------------------------------------------
 # Stake CO
@@ -782,6 +991,7 @@ def fetch_all_colombia(include_props: bool = True) -> Dict[str, Any]:
     all_props: List[Dict[str, Any]] = []
     book_counts: Dict[str, int] = {}
     errors: Dict[str, str] = {}
+    scraper_stats: Dict[str, Any] = {}
     captured_at = _now_iso()
 
     tasks = {
@@ -804,6 +1014,8 @@ def fetch_all_colombia(include_props: bool = True) -> Dict[str, Any]:
                 all_markets.extend(ms)
                 all_props.extend(ps)
                 book_counts[name] = len(ms) + len(ps)
+                if res.get("scraper_stats"):
+                    scraper_stats[name] = res["scraper_stats"]
                 if res.get("error"):
                     errors[name] = res["error"]
                 if book_counts[name] == 0:
@@ -819,6 +1031,7 @@ def fetch_all_colombia(include_props: bool = True) -> Dict[str, Any]:
         "props": all_props,
         "book_counts": book_counts,
         "errors": errors,
+        "scraper_stats": scraper_stats,
         "captured_at": captured_at,
     }
 

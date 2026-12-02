@@ -1,5 +1,6 @@
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from collectors.colombia_scraper import (
     _normalize_stake_probability,
@@ -8,6 +9,7 @@ from collectors.colombia_scraper import (
     _parse_stake_blob,
     build_closing_line_rows,
     capture_closing_lines,
+    kambi_prop_stat,
 )
 
 
@@ -36,6 +38,26 @@ def test_kambi_prop_parser():
     assert props[0]["over_odds"] == 1.75
     assert props[0]["under_odds"] == 2.1
     assert props[0]["canonical_player"] == "LeBron James"
+
+
+def test_kambi_current_threshold_fixture_is_parsed():
+    fixture = json.loads(
+        (Path(__file__).parent / "fixtures" / "kambi_player_props.json").read_text(encoding="utf-8")
+    )
+    markets, props = [], []
+    for bo in fixture["betOffers"]:
+        _parse_kambi_betoffer(bo, "BetPlay", "POR_vs_MIN_2026-12-02", _ev_info("POR_vs_MIN_2026-12-02"), markets, props)
+    assert len(props) == 3
+    assert kambi_prop_stat("10+ Points Scored By The Player - Including Overtime") == "player_points"
+    assert kambi_prop_stat("25+ Points, Rebounds & Assists By The Player - Including Overtime") == "player_pra"
+    by_player = {p["player"]: p for p in props}
+    assert by_player["Sidy Cissoko"]["line"] == 9.5
+    assert by_player["Sidy Cissoko"]["line_label"] == "10+"
+    assert by_player["Sidy Cissoko"]["over_odds"] == 3.1
+    assert by_player["Sidy Cissoko"]["under_odds"] is None
+    assert by_player["Donovan Clingan"]["market"] == "player_rebounds"
+    assert by_player["Deni Avdija"]["market"] == "player_pra"
+    assert len(markets) == 1 and markets[0]["market"] == "moneyline"
 
 
 def test_kambi_stale_outcome_is_skipped():

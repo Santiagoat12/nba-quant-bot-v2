@@ -10,7 +10,7 @@ from collections import Counter
 from typing import Any, Dict, Hashable, Iterable, List, Optional, Tuple
 
 STAGE_DEFS: List[Tuple[str, str, str]] = [
-    ("captured", "Lineas capturadas", "props no-live unicos"),
+    ("captured", "Lineas capturadas", "props unicos (incluye live)"),
     ("matched", "Jugador emparejado", "match_player contra nba_api"),
     ("game_logs", "Game logs >= 5", "muestra suficiente por stat"),
     ("projection", "Proyeccion calculada", "media ajustada > 0"),

@@ -461,9 +461,6 @@ def evaluate_player_props(
     # calcular la mejor cuota y el consenso sin margen.
     groups: Dict[Tuple[str, str, str, float], Dict[str, Any]] = {}
     for p in props:
-        if p.get("is_live"):
-            funnel.live_skipped += 1
-            continue
         raw_key = (
             p.get("match_key", ""),
             normalize_name(p.get("player", "")),
@@ -471,6 +468,10 @@ def evaluate_player_props(
             float(p.get("line") or 0.0),
         )
         funnel.capture(raw_key, p.get("bookmaker", "?"))
+        if p.get("is_live"):
+            funnel.live_skipped += 1
+            funnel.reject(raw_key, "live")
+            continue
         matched_key, _entry = resolve_player_entry(player_stats, p.get("player", ""))
         if not matched_key:
             funnel.reject(raw_key, "no_stats_match")
@@ -510,6 +511,7 @@ def evaluate_player_props(
             funnel.mark("game_logs", key)
 
         novig_overs, novig_unders = [], []
+        over_implied: List[float] = []
         best_over = {"odds": 0.0, "book": ""}
         best_under = {"odds": 0.0, "book": ""}
         for e in entries:
@@ -519,17 +521,26 @@ def evaluate_player_props(
                 best_over = {"odds": float(ov), "book": e.get("bookmaker", "")}
             if un and un > best_under["odds"]:
                 best_under = {"odds": float(un), "book": e.get("bookmaker", "")}
+            if ov:
+                over_implied.append(implied_prob(float(ov)))
             if ov and un:
                 po, pu = remove_vig_two_way(float(ov), float(un))
                 novig_overs.append(po)
                 novig_unders.append(pu)
+        one_sided = False
         if not novig_overs:
-            for key in keys:
-                funnel.reject(key, "no_two_way_market")
-            continue
-
-        p_mkt_over = float(np.mean(novig_overs))
-        p_mkt_under = float(np.mean(novig_unders))
+            if not config.ALLOW_ONE_SIDED_PROPS or not over_implied:
+                for key in keys:
+                    funnel.reject(key, "no_two_way_market")
+                continue
+            # Kambi hoy publica props de umbral solo con outcome Yes. Usamos
+            # la cuota implicita de esa cara; no inventamos un under.
+            one_sided = True
+            p_mkt_over = float(np.mean(over_implied))
+            p_mkt_under = 0.0
+        else:
+            p_mkt_over = float(np.mean(novig_overs))
+            p_mkt_under = float(np.mean(novig_unders))
         n_books = len({e.get("bookmaker") for e in entries if e.get("bookmaker")})
 
         proj, blend_info = _recent_projection(pstat, stat_key)
@@ -632,6 +643,9 @@ def evaluate_player_props(
         w_stat = _stat_weight(stat_key, max(1, n_books), is_low_sample)
         market_es = PROP_LABELS_ES.get(stat_key, stat_key)
         n_eff = max(3.0, min(float(std_n or gp_l10 or 5), 30.0))
+        line_label = str(sample_e.get("line_label") or f"{line:g}")
+        if one_sided:
+            warnings.append("Mercado one-sided: solo hay cuota para una cara (Kambi Yes)")
 
         candidates: List[Dict[str, Any]] = []
         for side, p_stat, p_mkt, best in [
@@ -737,13 +751,15 @@ def evaluate_player_props(
                     "bookmaker": cand["best"]["book"],
                     "market": market_es,
                     "market_code": stat_key,
-                    "selection": f"{sample_e['player']} — {cand['side']} {line} {market_es}",
+                    "selection": f"{sample_e['player']} — {cand['side']} {line_label} {market_es}",
                     "player": sample_e["player"],
                     "canonical_player": canonical_player(sample_e["player"]),
                     "player_id": pstat.get("player_id"),
                     "team": player_team,
                     "position": player_pos,
                     "line": line,
+                    "line_label": line_label,
+                    "market_style": "one_sided" if one_sided else "two_way",
                     "odds": round(odds, 2),
                     "implied_prob_pct": round(implied_prob(odds) * 100, 1),
                     "market_prob_pct": round(p_mkt * 100, 1),
@@ -1011,6 +1027,27 @@ def run_full_analysis(
     )
     parlays = build_safe_parlays(tier_a, bankroll_cop)
     funnel_data = funnel.as_dict()
+    scraper_data = colombia_data.get("scraper_stats", {}) or {}
+    scraper_total: Dict[str, Any] = {
+        "label": "Props descartados en scraper",
+        "prop_betoffers": 0,
+        "props": 0,
+        "one_sided": 0,
+        "live_props": 0,
+        "discarded": 0,
+        "reasons": {},
+    }
+    for book_stats in scraper_data.values():
+        if not isinstance(book_stats, dict):
+            continue
+        for key in ("prop_betoffers", "props", "one_sided", "live_props"):
+            scraper_total[key] += int(book_stats.get(key, 0) or 0)
+        for reason, count in (book_stats.get("reasons") or {}).items():
+            scraper_total["reasons"][reason] = int(scraper_total["reasons"].get(reason, 0)) + int(count)
+            scraper_total["discarded"] += int(count)
+    scraper_total["reasons"] = dict(sorted(scraper_total["reasons"].items(), key=lambda kv: -kv[1]))
+    funnel_data["scraper"] = scraper_data
+    funnel_data["scraper_stage"] = scraper_total
 
     return {
         "summary": {
@@ -1030,6 +1067,8 @@ def run_full_analysis(
             "bootstrap_samples": config.BOOTSTRAP_SAMPLES,
             "funnel": funnel_data,
             "unmatched_players": funnel_data["unmatched_players"],
+            "scraper": scraper_data,
+            "scraper_stage": scraper_total,
         },
         "funnel": funnel_data,
         "unmatched_players": funnel_data["unmatched_players"],

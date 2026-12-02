@@ -1,0 +1,63 @@
+{
+  "event": {
+    "id": 1028754457,
+    "name": "Portland Trail Blazers - Minnesota Timberwolves",
+    "homeName": "Portland Trail Blazers",
+    "awayName": "Minnesota Timberwolves",
+    "start": "2026-12-02T05:00:00Z",
+    "state": "STARTED"
+  },
+  "betOffers": [
+    {
+      "id": 1,
+      "criterion": {"englishLabel": "10+ Points Scored By The Player - Including Overtime"},
+      "outcomes": [
+        {
+          "status": "OPEN",
+          "participant": "Sidy Cissoko",
+          "line": 10000,
+          "odds": 3100,
+          "type": "OT_YES"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "criterion": {"englishLabel": "6+ Rebounds By The Player - Including Overtime"},
+      "outcomes": [
+        {
+          "status": "OPEN",
+          "participant": "Donovan Clingan",
+          "line": 6000,
+          "odds": 1850,
+          "type": "OT_YES"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "criterion": {"englishLabel": "25+ Points, Rebounds & Assists By The Player - Including Overtime"},
+      "outcomes": [
+        {
+          "status": "OPEN",
+          "participant": "Deni Avdija",
+          "line": 25000,
+          "odds": 1920,
+          "type": "OT_YES"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "criterion": {"englishLabel": "Moneyline - Including Overtime"},
+      "outcomes": [
+        {
+          "status": "OPEN",
+          "participant": "Portland Trail Blazers",
+          "odds": 1900,
+          "type": "OT_ONE"
+        }
+      ]
+    }
+  ]
+}

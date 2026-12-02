@@ -77,6 +77,8 @@ Variables mas importantes (ver `.env.example`):
 | `BOOTSTRAP_SAMPLES` | `300` | Muestras del bootstrap |
 | `K_EDGE` | `1.0` | Multiplicador de SE para revision |
 | `ENABLE_CLOSING_SCHEDULER` | `true` | Captura automatica de cierres |
+| `KAMBI_MAX_PROP_EVENTS` | `50` | Eventos Kambi a consultar para props |
+| `ALLOW_ONE_SIDED_PROPS` | `true` | Aceptar props Kambi de umbral solo Yes |
 
 Si expones la API fuera de `127.0.0.1`, define un `API_TOKEN` largo y aleatorio.
 Las escrituras (`POST`) exigen `X-API-Token` o `Authorization: Bearer ...`.
@@ -134,7 +136,32 @@ proyección, edge, significancia, Tier, riesgo y pick final, con el motivo de
 descarte más frecuente. Si la API está caída, el bot reintenta con backoff y
 responde un error claro.
 
-## Endpoints
+## Diagnostico de props Kambi
+
+Comando aislado (no toca el modelo ni apuestas):
+
+```bash
+python - <<'PY'
+from collectors.colombia_scraper import fetch_kambi_operator
+for casa in ("BetPlay", "Rushbet"):
+    data = fetch_kambi_operator(casa, include_props=True)
+    stats = data["scraper_stats"]
+    print(casa, "props:", len(data["props"]), "stats:", {
+        "betoffers": stats["betoffers"],
+        "prop_betoffers": stats["prop_betoffers"],
+        "props": stats["props"],
+        "one_sided": stats["one_sided"],
+        "live": stats["live_props"],
+        "reasons": stats["reasons"],
+        "sample": stats.get("sample_json"),
+    })
+PY
+ls -lh data/debug/kambi_betoffer_*.json
+```
+
+El campo que identifica un player prop es
+`betOffers[].criterion.englishLabel` (ej. `10+ Points Scored By The Player -
+Including Overtime`), y el lado es `outcomes[].type` (`OT_YES` / `OT_NO`).
 
 Lectura (404 si no hay snapshot):
 
@@ -213,10 +240,16 @@ tests/                        pytest
   liquidez. No hay backtest historico propio todavía; la infraestructura de CLV
   ya queda lista para calibrarlos.
 - **Player props:** BetPlay/Rushbet son la fuente principal de props de jugador.
-  Kambi puede servir solo mercados de partido en ciertos horarios (detail con 3
-  mercados). Si `summary.funnel.unique_lines == 0`, el dashboard lo muestra como
-  problema de disponibilidad, no de filtros. Stake/Betano no aportan props al
-  modelo.
+  Kambi ahora publica props de umbral con el formato
+  `"10+ Points Scored By The Player - Including Overtime"` y outcome
+  `OT_YES`/`OT_NO` (solo Yes en la practica). v3.2.1 parsea ambos formatos
+  (umbral y over/under historico). `ALLOW_ONE_SIDED_PROPS=true` permite modelar
+  la cara disponible usando la cuota implicita; si se pone `false`, esos props
+  se descartan. El detalle por evento y una muestra JSON quedan en
+  `summary.scraper` y `data/debug/kambi_betoffer_*.json`.
+- **Props live:** se capturan y se muestran en el dashboard, pero el motor no
+  apuesta props en vivo. Si `summary.funnel.live_props_skipped` es alto y
+  `unique_lines` solo contiene live, espera líneas pre-match.
 - **Push:** en lineas enteras se reporta `push_prob_pct`; el motor usa
   probabilidades condicionadas a no-push. La liquidacion real de push debe
   registrarse como `VOID` manualmente.

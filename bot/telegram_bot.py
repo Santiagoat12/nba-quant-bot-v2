@@ -257,9 +257,17 @@ def _funnel_text(summary: Dict[str, Any]) -> str:
         f"Entradas: {funnel.get('raw_entries', 0)} | Lineas unicas: {funnel.get('unique_lines', 0)}",
         "",
     ]
+    reason_map = {r.get("reason"): r.get("count") for r in (funnel.get("reasons") or [])}
     if not funnel.get("unique_lines"):
-        lines.append("No se capturaron player props en el snapshot. No es un filtro: revisa disponibilidad de Kambi (detail) o ejecuta /refresh mas cerca del partido.")
+        live = int(funnel.get("live_props_skipped") or 0)
+        if live:
+            lines.append(f"Se capturaron {live} props, pero todos son live; el motor no apuesta props en vivo. Espera pre-match.")
+        else:
+            lines.append("No se capturaron player props en el snapshot. No es un filtro: revisa disponibilidad de Kambi (detail) o ejecuta /refresh mas cerca del partido.")
         return "\n".join(lines)
+    if int(funnel.get("live_props_skipped") or 0) and reason_map.get("live"):
+        lines.append("")
+        lines.append(f"_Hay {funnel.get('live_props_skipped')} props live; el motor no apuesta props en vivo._")
     for stage in stages:
         pct = float(stage.get("pct_of_captured") or 0)
         bars = max(1, round(pct / 5)) if stage.get("count") else 0
@@ -272,7 +280,6 @@ def _funnel_text(summary: Dict[str, Any]) -> str:
     if unmatched:
         lines.append(f"Jugadores sin match: {len(unmatched)} (ver /summary en dashboard)")
     risk = next((s for s in stages if s.get("key") == "risk"), {})
-    reason_map = {r.get("reason"): r.get("count") for r in (funnel.get("reasons") or [])}
     if risk.get("count") == 0 and (reason_map.get("kelly_below_min") or reason_map.get("exposure_limit")):
         lines.append("")
         if reason_map.get("exposure_limit"):

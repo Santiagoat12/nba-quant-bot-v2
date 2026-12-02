@@ -402,7 +402,7 @@ function normPlayer(p) {
 function buildRows() {
   const map = new Map();
   for (const p of state.props) {
-    if (!p || p.is_live) continue;
+    if (!p) continue;
     const line = Number(p.line);
     if (!Number.isFinite(line)) continue;
     const key = [p.match_key || p.match_name || '', normPlayer(p), p.market || '', line].join('§');
@@ -412,12 +412,14 @@ function buildRows() {
         key, match_key: p.match_key || '', match: p.match_name || p.match_key || '—',
         player: p.player || '—', canonical_player: p.canonical_player || p.player || '',
         market: p.market || '', line, entries: [], books: new Set(),
+        lineLabel: p.line_label || String(line), isLive: !!p.is_live,
         bestOver: null, bestUnder: null, consOver: null, consUnder: null,
         evOver: null, evUnder: null, pickOver: null, pickUnder: null
       };
       map.set(key, row);
     }
     row.entries.push(p);
+    if (p.is_live) row.isLive = true;
     const book = p.bookmaker || '?';
     row.books.add(book);
     if (p.over_odds && (!row.bestOver || Number(p.over_odds) > row.bestOver.odds)) row.bestOver = { odds: Number(p.over_odds), book };
@@ -559,10 +561,10 @@ function renderTable() {
         : '<span class="muted small">—</span>';
       return `<tr data-key="${esc(row.key)}" class="${row.key === state.selectedKey ? 'selected' : ''}">
         <td><button class="star ${fav ? 'on' : ''}" data-fav="${esc(row.key)}" title="Favorito">${fav ? '★' : '☆'}</button></td>
-        <td class="match">${esc(row.match)}</td>
+        <td class="match">${row.isLive ? '<span class="pill review">LIVE</span> ' : ''}${esc(row.match)}</td>
         <td><span class="player">${esc(row.player)}</span></td>
         <td>${esc(MARKET_LABELS[row.market] || row.market)}</td>
-        <td class="num mono">${esc(row.line)}</td>
+        <td class="num mono">${esc(row.lineLabel || row.line)}</td>
         <td class="num mono">${esc(fmtOdds(row.bestOver?.odds))}<span class="book-tag">${esc(row.bestOver?.book || '')}</span></td>
         <td class="num mono">${esc(fmtOdds(row.bestUnder?.odds))}<span class="book-tag">${esc(row.bestUnder?.book || '')}</span></td>
         <td class="num mono">${row.consOver === null ? '—' : `${fmtPct(row.consOver * 100)} / ${fmtPct(row.consUnder * 100)}`}</td>
@@ -616,6 +618,27 @@ function renderFunnel() {
       <div class="bar ${count === 0 ? 'warn' : ''}"><div style="width:${Math.max(count ? 2 : 0, Math.min(100, pct))}%"></div></div>
     </div>`;
   }).join('');
+  const scraper = state.summary?.scraper || f.scraper || {};
+  const scraperBooks = Object.entries(scraper).filter(([, v]) => v && typeof v === 'object');
+  const scraperTotals = scraperBooks.reduce((acc, [, v]) => {
+    acc.bookoffers += Number(v.prop_betoffers || 0);
+    acc.props += Number(v.props || 0);
+    acc.live += Number(v.live_props || 0);
+    acc.oneSided += Number(v.one_sided || 0);
+    acc.discarded += Object.values(v.reasons || {}).reduce((a, n) => a + Number(n || 0), 0);
+    return acc;
+  }, { bookoffers: 0, props: 0, live: 0, oneSided: 0, discarded: 0 });
+  const scraperHtml = scraperBooks.length ? `<div class="detail-section" style="margin-bottom:12px">
+    <div class="small muted" style="margin-bottom:5px">Etapa previa · scraper Kambi (BetPlay/Rushbet)</div>
+    <div class="kv">
+      <span class="k">Player prop betOffers</span><span>${scraperTotals.bookoffers}</span>
+      <span class="k">Props parseados</span><span>${scraperTotals.props}</span>
+      <span class="k">One-sided (Yes)</span><span>${scraperTotals.oneSided}</span>
+      <span class="k">Live (no se apuestan)</span><span>${scraperTotals.live}</span>
+      <span class="k">Descartados en scraper</span><span>${scraperTotals.discarded}</span>
+    </div>
+    ${scraperBooks.map(([name, v]) => `<div class="small muted" style="margin-top:4px">${esc(name)}: ${v.prop_betoffers || 0} prop betOffers · ${v.props || 0} props · ${v.one_sided || 0} one-sided · motivos ${esc(JSON.stringify(v.reasons || {}))}</div>`).join('')}
+  </div>` : '';
   const reasons = (f.reasons || []).map(r => `<div class="reason-row"><span>${esc(r.reason)}</span><b class="mono">${r.count}</b></div>`).join('') || '<div class="muted small">Sin descartes registrados.</div>';
   const unmatched = f.unmatched_players || [];
   const unmatchedHtml = unmatched.length
@@ -629,7 +652,13 @@ function renderFunnel() {
   const sigStage = (f.stages || []).find(s => s.key === 'edge_significant') || { count: 0 };
   const tierStage = (f.stages || []).find(s => s.key === 'tier') || { count: 0 };
   if ((f.unique_lines || 0) === 0) {
-    note = `<div class="banner" style="margin-top:10px">No se capturaron <b>player props</b> en este snapshot. No es un filtro: Kambi puede estar sirviendo solo mercados de partido en este horario (Betano/Stake no aportan props al modelo). Revisa los logs de Kambi o espera a que abran player props.</div>`;
+    if ((f.live_props_skipped || 0) > 0) {
+      note = `<div class="banner" style="margin-top:10px">Se capturaron <b>${f.live_props_skipped} props</b>, pero todos son de partidos <b>live</b>; el motor no apuesta props en vivo. Espera líneas pre-match.</div>`;
+    } else {
+      note = `<div class="banner" style="margin-top:10px">No se capturaron <b>player props</b> en este snapshot. No es un filtro: revisa disponibilidad de Kambi (detail) o ejecuta Actualizar.</div>`;
+    }
+  } else if (finalStage.count === 0 && (reasonMap.live || 0) > 0 && (f.live_props_skipped || 0) > 0) {
+    note = `<div class="banner" style="margin-top:10px">Hay <b>${f.live_props_skipped} props live</b> capturados, pero no pre-match. El motor no apuesta props en vivo; espera líneas pre-match.</div>`;
   } else if (finalStage.count > 0) {
     note = `<div class="banner" style="margin-top:10px">El embudo dejó <b>${state.picks.length}</b> picks. Motivo de descarte más frecuente: <b>${esc(top || '—')}</b> (${reasonMap[top] || 0} líneas).</div>`;
   } else if (riskStage.count === 0 && (reasonMap.kelly_below_min || reasonMap.exposure_limit)) {
@@ -643,7 +672,7 @@ function renderFunnel() {
   if (tierStage.count > sigStage.count && finalStage.count > 0) {
     note += `<div class="small muted" style="margin-top:7px">Tier incluye ${tierStage.count - sigStage.count} línea(s) marcadas needs_review (edge dentro del ruido); por eso la etapa Tier puede superar a Edge significativo.</div>`;
   }
-  el.innerHTML = `<div class="funnel-grid">
+  el.innerHTML = `${scraperHtml}<div class="funnel-grid">
     <div>${stages}${unmatchedHtml}</div>
     <div>
       <div class="small muted" style="margin-bottom:6px">Motivos de descarte (primera causa)</div>
@@ -713,7 +742,7 @@ async function openDetail(key, preserve) {
   panel.hidden = false;
   document.getElementById('layout').classList.add('panel-open');
   document.getElementById('detail-title').textContent = row.player;
-  document.getElementById('detail-sub').textContent = `${row.match} · ${MARKET_LABELS[row.market] || row.market} ${row.line}`;
+  document.getElementById('detail-sub').textContent = `${row.match} · ${MARKET_LABELS[row.market] || row.market} ${row.lineLabel || row.line}`;
   body.innerHTML = '<div class="empty">Cargando detalle…</div>';
   document.querySelectorAll('tbody tr').forEach(tr => tr.classList.toggle('selected', tr.dataset.key === key));
   try {
@@ -829,7 +858,7 @@ function exportCsv() {
   const rows = state.filtered.length ? state.filtered : state.rows;
   const header = ['Partido', 'Jugador', 'Mercado', 'Linea', 'Mas', 'Casa Mas', 'Menos', 'Casa Menos', 'Consenso Over %', 'Consenso Under %', 'EV Over %', 'EV Under %', 'Casas', 'Pick Tier', 'Needs Review'];
   const lines = [header, ...rows.map(r => [
-    r.match, r.player, MARKET_LABELS[r.market] || r.market, r.line,
+    r.match, r.player, MARKET_LABELS[r.market] || r.market, r.lineLabel || r.line,
     r.bestOver?.odds ?? '', r.bestOver?.book ?? '', r.bestUnder?.odds ?? '', r.bestUnder?.book ?? '',
     r.consOver === null ? '' : (r.consOver * 100).toFixed(2), r.consUnder === null ? '' : (r.consUnder * 100).toFixed(2),
     r.evOver === null ? '' : r.evOver.toFixed(2), r.evUnder === null ? '' : r.evUnder.toFixed(2),

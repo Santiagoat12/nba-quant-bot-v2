@@ -1,4 +1,4 @@
-﻿# CHANGELOG v3.2 — Refactor completo desde v2.2
+# CHANGELOG v3.2 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬ÂÃƒâ€šÃ‚Â Refactor completo desde v2.2
 
 Fecha: 2026-12-02
 Rama base: `main` @ `cdb0d59` (v2.2)
@@ -10,7 +10,7 @@ Este changelog documenta el refactor completo solicitado. No se hizo merge a
 
 ---
 
-## Bloque A — Modelo estadistico y matematico
+## Bloque A ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬ÂÃƒâ€šÃ‚Â Modelo estadistico y matematico
 
 ### `models/distributions.py` (NUEVO)
 
@@ -91,7 +91,7 @@ Este changelog documenta el refactor completo solicitado. No se hizo merge a
 
 ---
 
-## Bloque B — Scrapers y calidad de datos
+## Bloque B ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬ÂÃƒâ€šÃ‚Â Scrapers y calidad de datos
 
 ### `utils/rate_limiter.py` (NUEVO)
 
@@ -148,7 +148,7 @@ Este changelog documenta el refactor completo solicitado. No se hizo merge a
 
 ---
 
-## Bloque C — Riesgo, bankroll y validacion
+## Bloque C ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬ÂÃƒâ€šÃ‚Â Riesgo, bankroll y validacion
 
 ### `storage/db.py`
 
@@ -186,7 +186,7 @@ Este changelog documenta el refactor completo solicitado. No se hizo merge a
 
 ---
 
-## Bloque D — Arquitectura, concurrencia y seguridad
+## Bloque D ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬ÂÃƒâ€šÃ‚Â Arquitectura, concurrencia y seguridad
 
 ### `api/server.py`
 
@@ -214,7 +214,7 @@ Este changelog documenta el refactor completo solicitado. No se hizo merge a
 
 ---
 
-## Bloque E — Dashboard web
+## Bloque E ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬ÂÃƒâ€šÃ‚Â Dashboard web
 
 ### `api/static/index.html` (NUEVO)
 
@@ -297,7 +297,7 @@ Verificaciones adicionales:
 
 ---
 
-# Continuacion v3.2 — diagnostico, bot cliente y dashboard interactivo
+# Continuacion v3.2 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â diagnostico, bot cliente y dashboard interactivo
 
 ## Diagnostico de Tiers vacios
 
@@ -371,7 +371,7 @@ Verificaciones adicionales:
 ## Tests
 
 ```text
-72 passed
+75 passed
 ```
 
 Nuevos: `tests/test_funnel.py`, `tests/test_bot.py`, `tests/test_run_all.py`.
@@ -393,3 +393,85 @@ de secretos, chat id, comandos `/props` y `/summary`, y `run_all --api-only`.
   no hay picks. Se documenta y se muestra en el dashboard.
 - No se agregaron fuentes nuevas de props (Stake/Betano no las aportan al modelo).
 - Los umbrales EV/K_EDGE/Kelly/exposicion no se relajaron.
+
+---
+
+# Fix regresion Kambi ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â player props v3.2.1
+
+## Causa raiz
+
+Kambi cambio el schema de player props en el endpoint
+`/betoffer/event/{id}.json`:
+
+- Antes: `criterion.englishLabel` = `Points Scored By The Player - Including
+  Overtime`, outcomes `OT_OVER`/`OT_UNDER` y `line` numerica.
+- Ahora: `criterion.englishLabel` = `10+ Points Scored By The Player -
+  Including Overtime`, outcome unico `OT_YES` (a veces `OT_NO`), y el umbral
+  viene en el label; el `line` del outcome es 10000.
+
+El parser v3.2.1 seguia comparando solo los labels exactos viejos y solo
+aceptaba `OT_OVER`/`OT_UNDER`. Evidencia con un evento real:
+
+```text
+betOffers 409
+old_exact_labels 0
+sample_new ['10+ Points Scored By The Player - Including Overtime', ...]
+outcome_types ['OT_CROSS','OT_ONE','OT_OVER','OT_TWO','OT_UNDER','OT_YES']
+```
+
+No era el rate limiter, el filtro de frescura ni `match_player`: era el
+contrato del scraper. Ademas, `max_prop_events=12` recortaba eventos cuando
+habia mas de 12 partidos; se subio a `KAMBI_MAX_PROP_EVENTS=50`.
+
+## Arreglo
+
+- `KAMBI_PROP_PATTERNS` + `kambi_prop_stat()` reconocen labels con umbral y
+  labels historicos.
+- Se aceptan `OT_YES`/`OT_NO` y `OT_OVER`/`OT_UNDER`.
+- El umbral `10+` se modela como linea `9.5` (P(X >= 10)) y se conserva
+  `line_label="10+"` para mostrar.
+- `ALLOW_ONE_SIDED_PROPS=true` permite evaluar la cara Yes con cuota implicita;
+  no se inventa un under.
+- El detalle por evento se expone en `summary.scraper`:
+  `betoffers`, `prop_betoffers`, `prop_outcomes`, `props`, `one_sided`,
+  `live_props`, `reasons` y `events`.
+- Se guarda una muestra `data/debug/kambi_betoffer_<event_id>.json` con
+  `KAMBI_DEBUG_SAMPLE=true`.
+- Los props live se capturan y se muestran en el dashboard, pero el motor los
+  descarta con motivo `live` (no se apuesta en vivo), coherente con v2.2.
+
+## Verificacion real
+
+Una captura aislada de BetPlay devolvio:
+
+```text
+props 295
+prop_betoffers 317
+prop_outcomes 317
+one_sided 295
+live_props 295
+reasons {'status_not_open': 22}
+```
+
+En el refresh completo:
+
+```text
+unique_lines 297
+raw_entries 592
+live_props_skipped 592
+reasons [{'reason':'live','count':296}]
+book_counts BetPlay 604, Rushbet 597, Betano 74, Stake 432
+```
+
+`props=296/297` demuestra que la captura ya no esta en 0. Esa corrida tenia solo
+props live (los futuros aun no tenian player props); por eso no hay picks.
+Cuando haya props pre-match, el motor los evalua con una o dos caras.
+
+## Tests
+
+- Fixture `tests/fixtures/kambi_player_props.json` con labels de umbral,
+  `OT_YES` y moneyline.
+- Test de contrato que exige 3 props parseados, lineas 9.5/5.5/24.5,
+  `line_label` `10+` y un mercado de partido.
+- Test de prop one-sided en `test_model.py`.
+- Total: **75 passed**.

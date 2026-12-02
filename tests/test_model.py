@@ -169,6 +169,54 @@ def test_evaluate_player_props_contract():
     assert pick["payout"]["stake_cop"] > 0
 
 
+def test_one_sided_prop_is_supported():
+    stats = _player_fixture()
+    props = [
+        {
+            "match_key": "LAL_vs_BOS_2026-12-03",
+            "match_name": "Lakers @ Celtics",
+            "home_abbr": "BOS",
+            "away_abbr": "LAL",
+            "bookmaker": "BetPlay",
+            "player": "LeBron James",
+            "market": "player_points",
+            "line": 24.5,
+            "line_label": "25+",
+            "over_odds": 1.80,
+            "under_odds": None,
+            "is_live": False,
+            "spread": 2.0,
+        },
+        {
+            "match_key": "LAL_vs_BOS_2026-12-03",
+            "match_name": "Lakers @ Celtics",
+            "home_abbr": "BOS",
+            "away_abbr": "LAL",
+            "bookmaker": "Rushbet",
+            "player": "LeBron James",
+            "market": "player_points",
+            "line": 24.5,
+            "line_label": "25+",
+            "over_odds": 1.75,
+            "under_odds": None,
+            "is_live": False,
+            "spread": 2.0,
+        },
+    ]
+    picks = evaluate_player_props(
+        props,
+        stats,
+        {"BOS": {"pace": 100, "def_rtg": 114}},
+        {"by_team": {}, "by_player": {}},
+        {"b2b_teams": [], "team_b2b_type": {}},
+        1_000_000,
+    )
+    assert picks
+    assert picks[0]["market_style"] == "one_sided"
+    assert picks[0]["line_label"] == "25+"
+    assert "one-sided" in " ".join(picks[0]["warnings"])
+
+
 def test_parlay_blocks_same_player():
     legs = [
         {

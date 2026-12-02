@@ -100,7 +100,13 @@ SCRAPER_MAX_RETRIES = int(os.getenv("SCRAPER_MAX_RETRIES", "3"))
 SCRAPER_BACKOFF_BASE = float(os.getenv("SCRAPER_BACKOFF_BASE", "0.6"))
 SCRAPER_TIMEOUT = float(os.getenv("SCRAPER_TIMEOUT", "15"))
 KAMBI_DETAIL_WORKERS = int(os.getenv("KAMBI_DETAIL_WORKERS", "3"))
+KAMBI_MAX_PROP_EVENTS = int(os.getenv("KAMBI_MAX_PROP_EVENTS", "50"))
 KAMBI_FRESHNESS_SECONDS = int(os.getenv("KAMBI_FRESHNESS_SECONDS", "30"))
+KAMBI_DEBUG_SAMPLE = os.getenv("KAMBI_DEBUG_SAMPLE", "true").lower() in {"1", "true", "yes", "on"}
+# Kambi publica actualmente props de umbral ("10+ puntos") solo con outcome
+# Yes (OT_YES). v2.2 exigia over+under y por eso los descartaba. v3.2.1 puede
+# modelar una sola cara usando la cuota implicita; se puede desactivar.
+ALLOW_ONE_SIDED_PROPS = os.getenv("ALLOW_ONE_SIDED_PROPS", "true").lower() in {"1", "true", "yes", "on"}
 BETANO_MIN_EVENTS = int(os.getenv("BETANO_MIN_EVENTS", "1"))
 DEBUG_HTML_DIR = os.getenv("DEBUG_HTML_DIR", "data/debug")
 
