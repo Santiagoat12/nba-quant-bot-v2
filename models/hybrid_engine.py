@@ -29,6 +29,7 @@ from collectors.nba_stats import (
     resolve_player_entry,
 )
 from models.distributions import over_under_probability, sample_projection
+from models.funnel import Funnel
 from utils.player_aliases import canonical_player, lookup_alias
 from utils.teams import normalize_name
 
@@ -396,6 +397,43 @@ def bootstrap_edge(
     }
 
 
+def _risk_remaining(
+    risk_context: Optional[Dict[str, Any]],
+    player_key: str,
+    market_key: str,
+) -> Optional[float]:
+    """Exposicion disponible para una pick, o None si no hay contexto."""
+    if not risk_context:
+        return None
+    current = float(risk_context.get("current_cop") or 0.0)
+    pending = float(risk_context.get("pending_cop") or 0.0)
+    initial = float(risk_context.get("initial_cop") or 0.0)
+    equity = max(initial, current + pending, 1.0)
+    daily_used = float(risk_context.get("daily_exposure_cop") or 0.0)
+    player_map = risk_context.get("player_exposure") or {}
+    market_map = risk_context.get("market_exposure") or {}
+    daily_limit = equity * config.MAX_DAILY_EXPOSURE_PCT
+    player_limit = equity * config.MAX_PLAYER_EXPOSURE_PCT
+    market_limit = equity * config.MAX_MARKET_EXPOSURE_PCT
+    remaining = min(
+        max(0.0, daily_limit - daily_used),
+        max(0.0, player_limit - float(player_map.get(player_key, 0.0) or 0.0)),
+        max(0.0, market_limit - float(market_map.get(market_key, 0.0) or 0.0)),
+    )
+    return max(0.0, remaining)
+
+
+def _cap_stake_by_risk(stake: int, remaining: Optional[float]) -> int:
+    if remaining is None:
+        return stake
+    if remaining < config.MIN_STAKE_COP:
+        return 0
+    cap = int(math.floor(remaining / 100.0) * 100)
+    if cap < config.MIN_STAKE_COP:
+        return 0
+    return min(stake, cap)
+
+
 def evaluate_player_props(
     props: List[Dict[str, Any]],
     player_stats: Dict[str, Dict[str, Any]],
@@ -404,7 +442,12 @@ def evaluate_player_props(
     b2b_info: Any,
     bankroll_cop: float,
     player_std: Optional[Dict[str, Dict[str, Any]]] = None,
+    diagnostics: Optional[Any] = None,
+    risk_context: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
+    from models.funnel import Funnel
+
+    funnel: Funnel = diagnostics if isinstance(diagnostics, Funnel) else Funnel()
     inj_by_player = _injury_lookup(injuries or {})
     inj_by_team = (injuries or {}).get("by_team", {})
     if isinstance(b2b_info, dict):
@@ -414,27 +457,57 @@ def evaluate_player_props(
         b2b_set = set(b2b_info or [])
         b2b_types = {}
 
-    grouped: Dict[Tuple[str, str, str, float], List[Dict[str, Any]]] = {}
+    # Agrupamos por linea canonica. Los book-level entries se conservan para
+    # calcular la mejor cuota y el consenso sin margen.
+    groups: Dict[Tuple[str, str, str, float], Dict[str, Any]] = {}
     for p in props:
         if p.get("is_live"):
+            funnel.live_skipped += 1
             continue
-        key, _entry = resolve_player_entry(player_stats, p.get("player", ""))
-        pkey = key or _canonical_key(p.get("player", ""))
-        gkey = (p["match_key"], pkey, p["market"], float(p["line"]))
-        grouped.setdefault(gkey, []).append(p)
+        raw_key = (
+            p.get("match_key", ""),
+            normalize_name(p.get("player", "")),
+            p.get("market", ""),
+            float(p.get("line") or 0.0),
+        )
+        funnel.capture(raw_key, p.get("bookmaker", "?"))
+        matched_key, _entry = resolve_player_entry(player_stats, p.get("player", ""))
+        if not matched_key:
+            funnel.reject(raw_key, "no_stats_match")
+            funnel.add_unmatched(p.get("player", ""), p.get("bookmaker", "?"))
+            continue
+        funnel.mark("matched", raw_key)
+        group_key = (p.get("match_key", ""), matched_key, p.get("market", ""), float(p.get("line") or 0.0))
+        group = groups.setdefault(group_key, {"entries": [], "keys": set()})
+        group["entries"].append(p)
+        group["keys"].add(raw_key)
 
     picks: List[Dict[str, Any]] = []
 
-    for (mkey, pnorm, stat_key, line), entries in grouped.items():
+    for (mkey, pnorm, stat_key, line), group in groups.items():
+        keys = group["keys"]
+        entries = group["entries"]
         sample_e = entries[0]
         pstat = player_stats.get(pnorm)
         if not pstat or not pstat.get("season", {}).get(stat_key):
+            for key in keys:
+                funnel.reject(key, "no_player_stat")
             continue
 
         inj_info = inj_by_player.get(pnorm) or inj_by_player.get(_canonical_key(sample_e.get("player", "")))
         status = (inj_info or {}).get("status", "").upper()
         if status in ("OUT", "DOUBTFUL"):
+            for key in keys:
+                funnel.reject(key, "player_out")
             continue
+
+        logs = pstat.get("game_logs", {}).get(stat_key) or []
+        if len(logs) < config.MIN_GAME_LOGS:
+            for key in keys:
+                funnel.reject(key, "insufficient_game_logs")
+            continue
+        for key in keys:
+            funnel.mark("game_logs", key)
 
         novig_overs, novig_unders = [], []
         best_over = {"odds": 0.0, "book": ""}
@@ -451,6 +524,8 @@ def evaluate_player_props(
                 novig_overs.append(po)
                 novig_unders.append(pu)
         if not novig_overs:
+            for key in keys:
+                funnel.reject(key, "no_two_way_market")
             continue
 
         p_mkt_over = float(np.mean(novig_overs))
@@ -459,7 +534,11 @@ def evaluate_player_props(
 
         proj, blend_info = _recent_projection(pstat, stat_key)
         if proj <= 0:
+            for key in keys:
+                funnel.reject(key, "projection_zero")
             continue
+        for key in keys:
+            funnel.mark("projection", key)
 
         gp_l10 = int(pstat.get("gp_l10") or 0)
         gp_l5 = int(pstat.get("gp_l5") or 0)
@@ -512,7 +591,6 @@ def evaluate_player_props(
             injuries_summary = f"⚠️ Jugador {status} · {injuries_summary}"
             warnings.append(f"Jugador {status}")
 
-        # Matchup por posicion y prop.
         matchup = {"multiplier": 1.0}
         rival_def_txt = ""
         if opp_team and opp_team in team_metrics:
@@ -527,7 +605,6 @@ def evaluate_player_props(
             else:
                 rival_def_txt = f"Rival {opp_team} defensa media ({opp_def:.1f})"
 
-        # B2B / 3-in-4.
         self_b2b_type = b2b_types.get(player_team, "b2b" if player_team in b2b_set else "none")
         opp_b2b_type = b2b_types.get(opp_team, "b2b" if opp_team in b2b_set else "none")
         if self_b2b_type == "b2b":
@@ -543,6 +620,8 @@ def evaluate_player_props(
             b2b_summary = "✅ Descansado (sin B2B)"
 
         if proj <= 0:
+            for key in keys:
+                funnel.reject(key, "projection_zero")
             continue
 
         std, std_source, std_n = get_stat_std(player_stats, pnorm, stat_key, player_std)
@@ -554,6 +633,7 @@ def evaluate_player_props(
         market_es = PROP_LABELS_ES.get(stat_key, stat_key)
         n_eff = max(3.0, min(float(std_n or gp_l10 or 5), 30.0))
 
+        candidates: List[Dict[str, Any]] = []
         for side, p_stat, p_mkt, best in [
             ("Más de", p_stat_over, p_mkt_over, best_over),
             ("Menos de", p_stat_under, p_mkt_under, best_under),
@@ -576,27 +656,77 @@ def evaluate_player_props(
             )
             se_edge = boot["edge_se"]
             needs_review = bool(ev < config.K_EDGE * se_edge)
-            pick_warnings = list(warnings)
-            if needs_review:
-                pick_warnings.append(
-                    f"Edge dentro del ruido (EV {ev*100:.1f}% < {config.K_EDGE:.1f}×SE {se_edge*100:.1f}%)"
-                )
-            if ev > 0.12:
-                pick_warnings.append("EV alto: confirmar titularidad/rotación antes de apostar")
-
             tier = classify_tier(p_final, odds, ev)
             if not tier:
                 continue
             if tier == "A" and is_low_sample:
                 tier = "B"
             if needs_review and tier == "A":
-                # No ascender a Tier A una senal que no supera el ruido.
                 tier = "B"
+            candidates.append(
+                {
+                    "side": side,
+                    "p_stat": p_stat,
+                    "p_mkt": p_mkt,
+                    "best": best,
+                    "odds": odds,
+                    "p_final": p_final,
+                    "ev": ev,
+                    "boot": boot,
+                    "se_edge": se_edge,
+                    "needs_review": needs_review,
+                    "tier": tier,
+                }
+            )
 
+        if not candidates:
+            for key in keys:
+                funnel.reject(key, "no_tier")
+            continue
+        if max(c["ev"] for c in candidates) <= 0:
+            for key in keys:
+                funnel.reject(key, "edge_non_positive")
+            continue
+        for key in keys:
+            funnel.mark("edge_positive", key)
+        if any(c["ev"] > config.K_EDGE * c["se_edge"] for c in candidates):
+            for key in keys:
+                funnel.mark("edge_significant", key)
+        for key in keys:
+            funnel.mark("tier", key)
+
+        accepted = 0
+        risk_reason = ""
+        for cand in candidates:
+            tier = cand["tier"]
             fraction = config.KELLY_FRACTIONS.get(tier, 0.03)
-            stake = kelly_stake_cop(p_final, odds, bankroll_cop, fraction=fraction)
+            stake = kelly_stake_cop(cand["p_final"], cand["odds"], bankroll_cop, fraction=fraction)
             if stake <= 0:
+                risk_reason = risk_reason or "kelly_below_min"
                 continue
+            remaining = _risk_remaining(risk_context, pnorm, stat_key)
+            stake = _cap_stake_by_risk(stake, remaining)
+            if stake <= 0:
+                risk_reason = risk_reason or ("exposure_limit" if remaining is not None else "kelly_below_min")
+                continue
+
+            accepted += 1
+            odds = cand["odds"]
+            p_stat = cand["p_stat"]
+            p_mkt = cand["p_mkt"]
+            p_final = cand["p_final"]
+            ev = cand["ev"]
+            boot = cand["boot"]
+            se_edge = cand["se_edge"]
+            needs_review = cand["needs_review"]
+            pick_warnings = list(warnings)
+            if needs_review:
+                pick_warnings.append(
+                    f"Edge dentro del ruido (EV {ev*100:.1f}% < {config.K_EDGE:.1f}×SE {se_edge*100:.1f}%)"
+                )
+                funnel.needs_review += 1
+            if ev > 0.12:
+                pick_warnings.append("EV alto: confirmar titularidad/rotación antes de apostar")
 
             picks.append(
                 {
@@ -604,10 +734,10 @@ def evaluate_player_props(
                     "tier": tier,
                     "match_key": mkey,
                     "match_name": sample_e.get("match_name", ""),
-                    "bookmaker": best["book"],
+                    "bookmaker": cand["best"]["book"],
                     "market": market_es,
                     "market_code": stat_key,
-                    "selection": f"{sample_e['player']} — {side} {line} {market_es}",
+                    "selection": f"{sample_e['player']} — {cand['side']} {line} {market_es}",
                     "player": sample_e["player"],
                     "canonical_player": canonical_player(sample_e["player"]),
                     "player_id": pstat.get("player_id"),
@@ -654,6 +784,14 @@ def evaluate_player_props(
                     "payout": _payout_summary(odds, stake),
                 }
             )
+
+        if accepted:
+            for key in keys:
+                funnel.mark("risk", key)
+                funnel.mark("final", key)
+        else:
+            for key in keys:
+                funnel.reject(key, risk_reason or "kelly_below_min")
 
     return picks
 
@@ -841,6 +979,7 @@ def run_full_analysis(
     player_std: Optional[Dict[str, Dict[str, Any]]] = None,
     risk_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    funnel = Funnel()
     prop_picks = evaluate_player_props(
         colombia_data.get("props", []),
         player_stats,
@@ -849,6 +988,8 @@ def run_full_analysis(
         b2b_info,
         bankroll_cop,
         player_std=player_std,
+        diagnostics=funnel,
+        risk_context=risk_context,
     )
     game_picks = evaluate_game_markets(
         colombia_data.get("markets", []),
@@ -869,6 +1010,7 @@ def run_full_analysis(
         sorted([p for p in all_picks if p["tier"] == "C"], key=lambda x: (-x["ev_pct"], -x["odds"]))[:8]
     )
     parlays = build_safe_parlays(tier_a, bankroll_cop)
+    funnel_data = funnel.as_dict()
 
     return {
         "summary": {
@@ -883,7 +1025,14 @@ def run_full_analysis(
             "bankroll_cop": bankroll_cop,
             "needs_review_count": sum(1 for p in all_picks if p.get("needs_review")),
             "risk_context": risk_context or {},
+            "min_stake_cop": config.MIN_STAKE_COP,
+            "k_edge": config.K_EDGE,
+            "bootstrap_samples": config.BOOTSTRAP_SAMPLES,
+            "funnel": funnel_data,
+            "unmatched_players": funnel_data["unmatched_players"],
         },
+        "funnel": funnel_data,
+        "unmatched_players": funnel_data["unmatched_players"],
         "tier_a": tier_a,
         "tier_b": tier_b,
         "tier_c": tier_c,

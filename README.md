@@ -1,4 +1,4 @@
-# NBA Quant Bot Colombia â€” v3.2
+# NBA Quant Bot Colombia — v3.2
 
 Bot local de analisis cuantitativo NBA para el mercado regulado de Colombia
 (BetPlay, Rushbet, Stake CO, Betano CO), con API FastAPI, dashboard web en
@@ -33,8 +33,13 @@ tiempo real, SQLite y bot de Telegram.
   refresh y 404 si no hay snapshot.
 - **Telegram:** `httpx.AsyncClient`, validacion de cuota/stake y errores
   granulares.
-- **Dashboard:** `api/static/index.html` con polling cada 30s, Tiers A/B/C,
-  resaltado de `needs_review`, EV con color y contexto.
+- **Dashboard:** `api/static/index.html` con tabla agrupada, filtros, panel lateral,
+  historial de odds, game logs, favoritos, CSV, embudo y progreso real.
+- **Diagnostico:** `summary.funnel` y `summary.unmatched_players` explican por que
+  una linea no llega a pick; no se relajan umbrales.
+- **Telegram:** cliente puro de la API, sin scraping local; `/props` y `/summary`.
+- **Arranque:** `python run_all.py` levanta API + bot; `--api-only` o token
+  ausente levantan solo la API.
 
 ## Requisitos
 
@@ -68,6 +73,7 @@ Variables mas importantes (ver `.env.example`):
 | `MAX_DAILY_EXPOSURE_PCT` | `0.15` | Exposicion diaria maxima |
 | `MAX_PLAYER_EXPOSURE_PCT` | `0.05` | Exposicion por jugador |
 | `MAX_MARKET_EXPOSURE_PCT` | `0.08` | Exposicion por mercado |
+| `MIN_STAKE_COP` | `500` | Minimo operativo; si Kelly da menos, no se apuesta |
 | `BOOTSTRAP_SAMPLES` | `300` | Muestras del bootstrap |
 | `K_EDGE` | `1.0` | Multiplicador de SE para revision |
 | `ENABLE_CLOSING_SCHEDULER` | `true` | Captura automatica de cierres |
@@ -81,7 +87,14 @@ El dashboard local funciona sin token mientras la API escuche en loopback.
 ```bash
 # API + bot con health check, logs y manejo de SIGTERM
 python run_all.py
+
+# Solo API (dashboard / tests / sin token de Telegram)
+python run_all.py --api-only
 ```
+
+Si falta `TELEGRAM_BOT_TOKEN`, `run_all.py` arranca solo la API y lo avisa en una
+linea. Si falta `TELEGRAM_CHAT_ID`, el bot lo intenta detectar con `getUpdates`
+cuando le escribes "hola"; lo guarda en `.env` y nunca imprime el token.
 
 o por separado:
 
@@ -100,7 +113,26 @@ curl -X POST "http://127.0.0.1:8000/api/nba/refresh?refresh_stats=true"
 ```
 
 El refresh corre en background. Consulta
-`GET /api/nba/refresh/status` para ver el progreso.
+`GET /api/nba/refresh/status` para el progreso real (`progress`, `stage`,
+`message`).
+
+## Bot de Telegram
+
+Es un cliente de la API local: no scrapea ni calcula nada.
+
+```text
+/start
+/refresh [stats]
+/picks
+/props LeBron James
+/summary
+/tiera /tierb /tierc /parlays /contraste /b2b /lesiones /bank /bet /settle
+```
+
+`/summary` muestra el embudo: líneas capturadas, emparejadas, game logs,
+proyección, edge, significancia, Tier, riesgo y pick final, con el motivo de
+descarte más frecuente. Si la API está caída, el bot reintenta con backoff y
+responde un error claro.
 
 ## Endpoints
 
@@ -111,6 +143,9 @@ Lectura (404 si no hay snapshot):
 - `GET /api/nba/events`
 - `GET /api/nba/markets`
 - `GET /api/nba/props`
+- `GET /api/nba/props?player=LeBron%20James`
+- `GET /api/nba/odds-history?match_key=...&market=...&line=...&player=...`
+- `GET /api/nba/player/{nombre}`
 - `GET /api/nba/injuries`
 - `GET /api/nba/b2b`
 - `GET /api/bankroll`
@@ -138,7 +173,7 @@ Cobertura minima incluida:
 - alias/matching de jugadores y match key con fecha,
 - contratos de parsers Kambi/Stake/Betano,
 - migracion SQLite v2.2 -> v3.2, WAL, limites, CLV,
-- API, dashboard y autenticacion.
+- API, dashboard, autenticacion, embudo, cliente del bot y `run_all --api-only`.
 
 ## Estructura
 
@@ -151,10 +186,12 @@ collectors/injuries_b2b.py    ESPN <48h, b2b / 3in4
 collectors/odds_api_contrast.py contraste sharp opcional
 models/distributions.py       NB, Poisson, truncada, CDF empirica
 models/hybrid_engine.py       proyeccion, log-odds, edge, riesgo
+models/funnel.py              embudo de diagnostico
 storage/db.py                 WAL, transacciones, exposicion, CLV
 utils/player_aliases.py       150+ alias + fuzzy matching
 utils/rate_limiter.py         token bucket, reintentos, jitter
-bot/telegram_bot.py           bot async
+bot/telegram_bot.py           cliente async de la API
+run_all.py                    API + bot, health check, --api-only
 tests/                        pytest
 ```
 
@@ -173,8 +210,13 @@ tests/                        pytest
 - **Posiciones:** se usa un endpoint masivo cuando expone posicion; si no, se
   consulta `CommonPlayerInfo` para los 80 jugadores con mas minutos.
 - **Calibracion:** los pesos estadistica/mercado son heuristicos por mercado y
-  liquidez. No hay backtest historico propio todavÃ­a; la infraestructura de CLV
+  liquidez. No hay backtest historico propio todavía; la infraestructura de CLV
   ya queda lista para calibrarlos.
+- **Player props:** BetPlay/Rushbet son la fuente principal de props de jugador.
+  Kambi puede servir solo mercados de partido en ciertos horarios (detail con 3
+  mercados). Si `summary.funnel.unique_lines == 0`, el dashboard lo muestra como
+  problema de disponibilidad, no de filtros. Stake/Betano no aportan props al
+  modelo.
 - **Push:** en lineas enteras se reporta `push_prob_pct`; el motor usa
   probabilidades condicionadas a no-push. La liquidacion real de push debe
   registrarse como `VOID` manualmente.

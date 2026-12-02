@@ -81,7 +81,16 @@ def test_picks_served_after_snapshot(client):
     db.save_snapshot(
         "picks",
         {
-            "summary": {"version": "3.2.0"},
+            "summary": {
+                "version": "3.2.0",
+                "funnel": {
+                    "stages": [{"key": "captured", "label": "Lineas capturadas", "count": 10, "pct_of_captured": 100.0}],
+                    "reasons": [{"reason": "no_tier", "count": 9, "pct": 90.0}],
+                    "top_reason": {"reason": "no_tier", "count": 9, "pct": 90.0},
+                    "unmatched_players": [{"player": "X", "count": 1, "books": ["BetPlay"]}],
+                },
+                "unmatched_players": [{"player": "X", "count": 1, "books": ["BetPlay"]}],
+            },
             "tier_a": [{"selection": "x"}],
             "tier_b": [],
             "tier_c": [],
@@ -93,6 +102,72 @@ def test_picks_served_after_snapshot(client):
     body = response.json()
     assert body["tier_a"][0]["selection"] == "x"
     assert body["updated_at"]
+    assert body["summary"]["funnel"]["top_reason"]["reason"] == "no_tier"
+    assert body["unmatched_players"][0]["player"] == "X"
+
+
+def test_odds_history_endpoint(client):
+    test_client, db = client
+    db.record_odds_batch(
+        [
+            {
+                "match_key": "BOS_vs_LAL_2026-12-02",
+                "bookmaker": "BetPlay",
+                "market": "player_points",
+                "selection": "LeBron James",
+                "line": 24.5,
+                "odds": 1.95,
+                "player": "LeBron James",
+                "side": "over",
+            }
+        ]
+    )
+    response = test_client.get(
+        "/api/nba/odds-history?match_key=BOS_vs_LAL_2026-12-02&market=player_points&line=24.5&player=LeBron%20James"
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["count"] == 1
+    assert body["history"][0]["bookmaker"] == "BetPlay"
+
+
+def test_player_detail_endpoint(client):
+    test_client, db = client
+    db.save_snapshot(
+        "player_stats",
+        {
+            "lebron james": {
+                "player": "LeBron James",
+                "canonical_player": "LeBron James",
+                "player_id": 2544,
+                "team": "LAL",
+                "position": "SF",
+                "gp": 15,
+                "gp_l10": 10,
+                "gp_l5": 5,
+                "season": {"player_points": 26.0},
+                "l10": {"player_points": 27.0},
+                "l5": {"player_points": 28.0},
+                "game_logs": {"player_points": [20, 21, 22, 23, 24]},
+                "minutes_logs": [30, 31, 32, 33, 34],
+                "game_dates": ["2026-12-01"] * 5,
+            }
+        },
+    )
+    response = test_client.get("/api/nba/player/LeBron%20James")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["player"] == "LeBron James"
+    assert body["game_logs"]["player_points"][-1] == 24
+
+
+def test_refresh_status_has_progress(client):
+    test_client, _ = client
+    server._refresh_state.update({"running": False, "progress": 100, "stage": "done", "message": "ok"})
+    response = test_client.get("/api/nba/refresh/status")
+    assert response.status_code == 200
+    assert response.json()["progress"] == 100
+    assert response.json()["stage"] == "done"
 
 
 def test_refresh_returns_accepted_in_background(client, monkeypatch):

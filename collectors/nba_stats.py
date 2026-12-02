@@ -126,20 +126,31 @@ def _load_game_logs(season: str) -> List[Dict[str, Any]]:
     """Intenta varias fuentes de game logs sin romper el refresh."""
     raw_rows: List[Dict[str, Any]] = []
 
-    # 1) Endpoint moderno, una sola llamada para toda la liga.
+    # 1) Endpoint moderno, una sola llamada para toda la liga. En algunas
+    # versiones de nba_api el modulo no existe: se detecta sin lanzar
+    # ImportError ruidoso y se cae a LeagueGameLog.
+    modern = None
     try:
-        from nba_api.stats.endpoints import leaguedashplayergamelogs
+        from importlib.util import find_spec
 
-        df = _season_rows(
-            leaguedashplayergamelogs.LeagueDashPlayerGameLogs,
-            season=season,
-            season_type_nullable="Regular Season",
-            timeout=30,
-        )
-        raw_rows = df.to_dict("records")
-        logger.info("[NBAStats] game logs via LeagueDashPlayerGameLogs: %s filas", len(raw_rows))
-    except Exception as exc:
-        logger.warning("[NBAStats] LeagueDashPlayerGameLogs no disponible: %s", exc)
+        if find_spec("nba_api.stats.endpoints.leaguedashplayergamelogs") is not None:
+            from nba_api.stats.endpoints import leaguedashplayergamelogs as modern
+    except (ImportError, ModuleNotFoundError, AttributeError):
+        modern = None
+    if modern is not None and hasattr(modern, "LeagueDashPlayerGameLogs"):
+        try:
+            df = _season_rows(
+                modern.LeagueDashPlayerGameLogs,
+                season=season,
+                season_type_nullable="Regular Season",
+                timeout=30,
+            )
+            raw_rows = df.to_dict("records")
+            logger.info("[NBAStats] game logs via LeagueDashPlayerGameLogs: %s filas", len(raw_rows))
+        except Exception as exc:
+            logger.info("[NBAStats] LeagueDashPlayerGameLogs fallo (%s); uso fallback LeagueGameLog", exc)
+    else:
+        logger.info("[NBAStats] nba_api sin LeagueDashPlayerGameLogs; uso LeagueGameLog")
 
     # 2) LeagueGameLog P (mas universal en versiones viejas de nba_api).
     if not raw_rows:

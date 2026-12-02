@@ -27,6 +27,7 @@ from collectors.nba_stats import (
     fetch_player_baselines,
     fetch_player_positions,
     fetch_team_advanced_metrics,
+    resolve_player_entry,
 )
 from collectors.odds_api_contrast import fetch_odds_api_contrast
 from models.hybrid_engine import run_full_analysis
@@ -47,7 +48,20 @@ _refresh_state: Dict[str, Any] = {
     "finished_at": None,
     "last_error": None,
     "last_summary": None,
+    "progress": 0,
+    "stage": "idle",
+    "message": "Sin refresco en curso",
 }
+
+
+def _set_progress(progress: int, stage: str, message: str) -> None:
+    _refresh_state.update(
+        {
+            "progress": max(0, min(100, int(progress))),
+            "stage": stage,
+            "message": message,
+        }
+    )
 
 
 def _now_iso() -> str:
@@ -127,10 +141,12 @@ def perform_refresh(refresh_stats: bool = False) -> Dict[str, Any]:
     _refresh_state.update(
         {"running": True, "started_at": _now_iso(), "finished_at": None, "last_error": None}
     )
+    _set_progress(2, "scraping", "Consultando BetPlay, Rushbet, Stake y Betano")
     try:
         logger.info("Iniciando refresco v3.2 (stats=%s)...", refresh_stats)
         colombia = fetch_all_colombia(include_props=True)
         colombia = _attach_spreads(colombia)
+        _set_progress(35, "stats", "Cargando promedios y game logs NBA")
 
         cached_pstats = db.get_latest_snapshot("player_stats")
         cached_tmetrics = db.get_latest_snapshot("team_metrics")
@@ -142,6 +158,7 @@ def perform_refresh(refresh_stats: bool = False) -> Dict[str, Any]:
                 db.save_snapshot("player_stats", player_stats)
         else:
             player_stats = cached_pstats["data"]
+        _set_progress(55, "std", "Calculando varianza empirica y shrinkage")
 
         if refresh_stats or not cached_tmetrics:
             team_metrics = fetch_team_advanced_metrics()
@@ -150,15 +167,17 @@ def perform_refresh(refresh_stats: bool = False) -> Dict[str, Any]:
         else:
             team_metrics = cached_tmetrics["data"]
 
-        if refresh_stats or not cached_std or (cached_pstats and not refresh_stats and not cached_std):
+        if refresh_stats or not cached_std:
             positions = fetch_player_positions(player_stats)
             player_std = build_player_std_snapshot(player_stats, positions)
             db.save_snapshot("player_std", player_std)
         else:
             player_std = cached_std["data"]
+        _set_progress(70, "context", "Consultando lesiones y Back-to-Back")
 
         injuries = fetch_nba_injuries(player_stats=player_stats)
         b2b = fetch_back_to_back_teams()
+        _set_progress(82, "analysis", "Calculando edge, tiers y embudo")
 
         db.record_odds_batch(colombia.get("markets", []))
         db.record_odds_batch(_props_to_odds_rows(colombia))
@@ -175,20 +194,34 @@ def perform_refresh(refresh_stats: bool = False) -> Dict[str, Any]:
             risk_context={
                 "daily_exposure_cop": bankroll.get("daily_exposure_cop", 0),
                 "pending_cop": bankroll.get("in_play_cop", 0),
+                "initial_cop": bankroll.get("initial_cop", 0),
+                "current_cop": bankroll.get("current_cop", 0),
+                "player_exposure": bankroll.get("player_exposure", {}),
+                "market_exposure": bankroll.get("market_exposure", {}),
             },
         )
         analysis["summary"]["book_errors"] = colombia.get("errors", {})
+        _set_progress(94, "saving", "Guardando snapshots")
 
         db.save_snapshot("colombia_raw", colombia)
         db.save_snapshot("injuries", injuries)
         db.save_snapshot("b2b", b2b)
         db.save_snapshot("picks", analysis)
         _refresh_state["last_summary"] = analysis.get("summary")
-        logger.info("Refresco completado: %s", analysis.get("summary"))
+        logger.info(
+            "Refresco completado: events=%s tiers A/B/C=%s/%s/%s top_reason=%s",
+            analysis.get("summary", {}).get("events_count"),
+            analysis.get("summary", {}).get("tier_a_count"),
+            analysis.get("summary", {}).get("tier_b_count"),
+            analysis.get("summary", {}).get("tier_c_count"),
+            (analysis.get("summary", {}).get("funnel", {}) or {}).get("top_reason"),
+        )
+        _set_progress(100, "done", "Refresco completado")
         return {"ok": True, "summary": analysis.get("summary", {})}
     except Exception as exc:
         logger.exception("Refresco fallo: %s", exc)
         _refresh_state["last_error"] = str(exc)
+        _set_progress(100, "error", f"Error: {exc}")
         return {"ok": False, "error": str(exc)}
     finally:
         _refresh_state["running"] = False
@@ -367,6 +400,55 @@ def api_props(bookmaker: Optional[str] = None, player: Optional[str] = None):
     return {"updated_at": snap["created_at"], "count": len(items), "props": items}
 
 
+@app.get("/api/nba/odds-history")
+def api_odds_history(
+    match_key: Optional[str] = None,
+    market: Optional[str] = None,
+    line: Optional[float] = None,
+    player: Optional[str] = None,
+    limit: int = 120,
+):
+    rows = db.get_odds_history(
+        match_key=match_key,
+        market=market,
+        line=line,
+        player=player,
+        limit=limit,
+    )
+    return {"count": len(rows), "history": rows}
+
+
+@app.get("/api/nba/player/{player_name}")
+def api_player_detail(player_name: str):
+    stats_snap = db.get_latest_snapshot("player_stats")
+    if not stats_snap:
+        raise HTTPException(status_code=404, detail="Sin snapshot de jugadores")
+    player_stats = stats_snap["data"]
+    key, entry = resolve_player_entry(player_stats, player_name)
+    if not key or not entry:
+        raise HTTPException(status_code=404, detail="Jugador no encontrado en nba_api")
+    std_snap = db.get_latest_snapshot("player_std")
+    std_entry = (std_snap["data"] if std_snap else {}).get(key, {})
+    return {
+        "player": entry.get("player"),
+        "canonical_player": entry.get("canonical_player"),
+        "player_id": entry.get("player_id"),
+        "team": entry.get("team"),
+        "position": entry.get("position"),
+        "gp": entry.get("gp"),
+        "gp_l10": entry.get("gp_l10"),
+        "gp_l5": entry.get("gp_l5"),
+        "min_season": entry.get("min_season"),
+        "season": entry.get("season", {}),
+        "l10": entry.get("l10", {}),
+        "l5": entry.get("l5", {}),
+        "game_logs": entry.get("game_logs", {}),
+        "minutes_logs": entry.get("minutes_logs", []),
+        "game_dates": entry.get("game_dates", []),
+        "std": std_entry.get("stats", {}),
+    }
+
+
 @app.get("/api/nba/injuries")
 def api_injuries(team: Optional[str] = None):
     snap = _require_snapshot("injuries")
@@ -386,6 +468,8 @@ def api_b2b():
 def api_picks():
     snap = _require_snapshot("picks")
     payload = {"updated_at": snap["created_at"], **snap["data"]}
+    summary = payload.get("summary") or {}
+    payload.setdefault("unmatched_players", summary.get("unmatched_players", []))
     return payload
 
 

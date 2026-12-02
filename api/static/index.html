@@ -3,117 +3,872 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>NBA Quant Bot — Props en Tiempo Real</title>
+<title>NBA Quant Bot — Líneas y Picks en Tiempo Real</title>
 <style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: 'Segoe UI', Arial, sans-serif; background: #0d1117; color: #c9d1d9; padding: 20px; }
-  h1 { color: #58a6ff; margin-bottom: 10px; }
-  .status { font-size: 0.9em; color: #8b949e; margin-bottom: 20px; }
-  .tier-section { margin-bottom: 30px; }
-  .tier-title { font-size: 1.2em; font-weight: bold; margin-bottom: 10px; }
-  .tier-a .tier-title { color: #3fb950; }
-  .tier-b .tier-title { color: #d29922; }
-  .tier-c .tier-title { color: #db6d28; }
-  .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 15px; margin-bottom: 10px; }
-  .card:hover { border-color: #58a6ff; }
-  .card-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
-  .selection { font-weight: bold; color: #e6edf3; }
-  .bookmaker { color: #8b949e; font-size: 0.9em; }
-  .stats-row { display: flex; gap: 15px; flex-wrap: wrap; font-size: 0.9em; }
-  .stat { background: #21262d; padding: 4px 8px; border-radius: 4px; }
-  .stat.ev-positive { color: #3fb950; }
-  .stat.ev-negative { color: #f85149; }
-  .warnings { margin-top: 8px; font-size: 0.85em; color: #d29922; }
-  .needs-review { border-left: 4px solid #d29922; }
-  .empty { color: #8b949e; font-style: italic; }
-  .refresh-btn { background: #238636; color: white; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer; margin-bottom: 20px; }
+  :root {
+    --bg: #0b1017;
+    --bg-2: #111820;
+    --card: #151d27;
+    --card-2: #1b2531;
+    --border: #2a3746;
+    --text: #d7e0ea;
+    --muted: #8b9bad;
+    --blue: #58a6ff;
+    --green: #3fb950;
+    --green-bg: rgba(63, 185, 80, .12);
+    --yellow: #d29922;
+    --yellow-bg: rgba(210, 153, 34, .13);
+    --red: #f85149;
+    --red-bg: rgba(248, 81, 73, .12);
+    --orange: #db6d28;
+    --shadow: 0 12px 30px rgba(0, 0, 0, .28);
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  html, body { min-height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: "Segoe UI", Inter, system-ui, -apple-system, Arial, sans-serif;
+    font-size: 14px; line-height: 1.45;
+  }
+  button, input, select { font: inherit; }
+  button { cursor: pointer; }
+  .app { max-width: 1680px; margin: 0 auto; padding: 16px; }
+  .topbar {
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    padding: 14px 16px; margin-bottom: 14px;
+    background: linear-gradient(120deg, #111c2a, #111820 70%);
+    border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; margin-right: auto; }
+  .brand-icon { font-size: 1.6em; }
+  .brand h1 { margin: 0; font-size: 1.18em; letter-spacing: .2px; }
+  .brand small { display: block; color: var(--muted); font-weight: 400; font-size: .78em; margin-top: 2px; }
+  .status-bar {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    color: var(--muted); font-size: .88em;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; margin-right: 5px; }
+  .dot.bad { background: var(--red); }
+  .dot.busy { background: var(--yellow); }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip { background: var(--card-2); border: 1px solid var(--border); border-radius: 999px; padding: 3px 9px; color: var(--muted); font-size: .8em; white-space: nowrap; }
+  .btn {
+    border: 1px solid var(--border); background: var(--card-2); color: var(--text);
+    border-radius: 8px; padding: 9px 13px; display: inline-flex; align-items: center; gap: 8px;
+    transition: .16s ease; white-space: nowrap;
+  }
+  .btn:hover { border-color: var(--blue); transform: translateY(-1px); }
+  .btn.primary { background: #1f6f43; border-color: #2ea043; color: #fff; }
+  .btn.primary:hover { background: #238636; }
+  .btn.danger { border-color: #7d2b2b; color: #ffb4ad; }
+  .btn:disabled { opacity: .55; cursor: not-allowed; transform: none; }
+  .spinner {
+    width: 14px; height: 14px; border: 2px solid rgba(255,255,255,.3);
+    border-top-color: #fff; border-radius: 50%; animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .refresh-progress { width: 100%; height: 4px; background: var(--card-2); border-radius: 999px; overflow: hidden; margin-top: 4px; }
+  .refresh-progress > div { height: 100%; width: 0; background: linear-gradient(90deg, var(--blue), var(--green)); transition: width .4s ease; }
+  .grid { display: grid; grid-template-columns: minmax(0, 1fr) 390px; gap: 14px; align-items: start; }
+  .grid.panel-open { grid-template-columns: minmax(0, 1fr) 430px; }
+  .stack { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+    box-shadow: var(--shadow); min-width: 0;
+  }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+  .card-head h2 { margin: 0; font-size: .98em; }
+  .card-head .sub { color: var(--muted); font-size: .8em; }
+  .card-body { padding: 14px; }
+  .card-body.tight { padding: 0; }
+  .muted { color: var(--muted); }
+  .small { font-size: .84em; }
+  .mono { font-variant-numeric: tabular-nums; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .green { color: var(--green); } .red { color: var(--red); } .yellow { color: var(--yellow); } .blue { color: var(--blue); }
+  .banner { padding: 10px 14px; border-radius: 8px; background: var(--yellow-bg); border: 1px solid rgba(210,153,34,.4); color: #e3b341; }
+  .banner.error { background: var(--red-bg); border-color: rgba(248,81,73,.4); color: #ffb4ad; }
+  .funnel-grid { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(240px, .9fr); gap: 18px; }
+  .funnel-stage { margin-bottom: 9px; }
+  .funnel-label { display: flex; justify-content: space-between; gap: 10px; font-size: .82em; margin-bottom: 3px; }
+  .funnel-label span:first-child { color: var(--muted); }
+  .bar { height: 9px; background: var(--card-2); border-radius: 999px; overflow: hidden; }
+  .bar > div { height: 100%; background: linear-gradient(90deg, #2f81f7, #3fb950); border-radius: 999px; transition: width .4s ease; }
+  .bar.warn > div { background: linear-gradient(90deg, #d29922, #db6d28); }
+  .reason-list { display: flex; flex-direction: column; gap: 5px; font-size: .84em; }
+  .reason-row { display: flex; justify-content: space-between; gap: 10px; padding: 4px 7px; background: var(--card-2); border-radius: 5px; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+  .toolbar input[type="search"] { min-width: 200px; flex: 1 1 240px; }
+  input[type="search"], input[type="number"], select {
+    background: var(--bg-2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 7px; padding: 8px 10px; outline: none;
+  }
+  input:focus, select:focus { border-color: var(--blue); box-shadow: 0 0 0 2px rgba(88,166,255,.15); }
+  .check { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: .84em; white-space: nowrap; }
+  .check input { accent-color: var(--blue); }
+  .table-wrap { max-height: 650px; overflow: auto; }
+  table { border-collapse: collapse; width: 100%; min-width: 1020px; }
+  th, td { padding: 8px 9px; border-bottom: 1px solid rgba(42,55,70,.65); text-align: left; vertical-align: middle; }
+  th { position: sticky; top: 0; z-index: 2; background: #111a24; color: var(--muted); font-size: .78em; text-transform: uppercase; letter-spacing: .04em; cursor: pointer; user-select: none; white-space: nowrap; }
+  th:hover { color: var(--blue); }
+  th .arrow { font-size: .8em; margin-left: 3px; color: var(--blue); }
+  tbody tr { cursor: pointer; transition: background .12s; }
+  tbody tr:hover { background: rgba(88,166,255,.07); }
+  tbody tr.selected { background: rgba(88,166,255,.12); outline: 1px solid rgba(88,166,255,.3); }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .star { color: #556476; font-size: 1.1em; background: none; border: 0; padding: 0 3px; }
+  .star.on { color: #f2cc60; }
+  .match { color: var(--text); font-weight: 600; white-space: nowrap; }
+  .player { font-weight: 600; white-space: nowrap; }
+  .book-tag { color: var(--muted); font-size: .78em; display: block; }
+  .pill { display: inline-block; border: 1px solid var(--border); background: var(--card-2); padding: 2px 7px; border-radius: 999px; font-size: .76em; white-space: nowrap; }
+  .pill.a { color: var(--green); border-color: rgba(63,185,80,.45); }
+  .pill.b { color: var(--yellow); border-color: rgba(210,153,34,.45); }
+  .pill.c { color: var(--orange); border-color: rgba(219,109,40,.45); }
+  .pill.review { color: var(--yellow); background: var(--yellow-bg); border-color: rgba(210,153,34,.55); }
+  .pill.ev { color: var(--green); }
+  .empty { padding: 30px 16px; text-align: center; color: var(--muted); font-style: italic; }
+  .pager { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 14px; border-top: 1px solid var(--border); color: var(--muted); font-size: .84em; flex-wrap: wrap; }
+  .pager .pages { display: flex; gap: 5px; }
+  .pager button { background: var(--card-2); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 5px 9px; }
+  .pager button.active { border-color: var(--blue); color: var(--blue); }
+  .pager button:disabled { opacity: .4; }
+  .tier-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .tier-col { min-width: 0; }
+  .tier-title { font-weight: 700; margin: 0 0 8px; font-size: .95em; }
+  .tier-a .tier-title { color: var(--green); } .tier-b .tier-title { color: var(--yellow); } .tier-c .tier-title { color: var(--orange); }
+  .pick-card { background: var(--card-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 8px; cursor: pointer; transition: .14s; }
+  .pick-card:hover { border-color: var(--blue); transform: translateY(-1px); }
+  .pick-card.review { border-left: 3px solid var(--yellow); }
+  .pick-top { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+  .pick-sel { font-weight: 700; color: #e6edf3; font-size: .9em; }
+  .pick-meta { color: var(--muted); font-size: .78em; margin-top: 3px; }
+  .pick-stats { display: flex; gap: 7px; flex-wrap: wrap; margin-top: 7px; font-size: .78em; }
+  .pick-stats span { background: rgba(255,255,255,.04); border: 1px solid var(--border); padding: 2px 6px; border-radius: 4px; }
+  .warnings { color: var(--yellow); font-size: .78em; margin-top: 6px; }
+  .side-panel {
+    position: sticky; top: 14px; max-height: calc(100vh - 28px); overflow: hidden;
+    display: flex; flex-direction: column;
+  }
+  .side-panel[hidden] { display: none; }
+  .panel-body { overflow: auto; padding: 14px; }
+  .panel-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; padding: 13px 14px; border-bottom: 1px solid var(--border); }
+  .panel-head h2 { margin: 0; font-size: 1em; }
+  .panel-head small { color: var(--muted); font-size: .8em; }
+  .icon-btn { background: none; border: 1px solid var(--border); color: var(--muted); border-radius: 6px; padding: 4px 8px; }
+  .detail-section { margin-bottom: 16px; }
+  .detail-section h3 { font-size: .86em; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin: 0 0 7px; }
+  .kv { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; font-size: .84em; }
+  .kv .k { color: var(--muted); }
+  .mini-table { width: 100%; min-width: 0; font-size: .8em; }
+  .mini-table th, .mini-table td { padding: 5px 4px; }
+  .spark { width: 100%; height: 70px; background: var(--bg-2); border: 1px solid var(--border); border-radius: 6px; }
+  .log-row { display: flex; justify-content: space-between; border-bottom: 1px solid rgba(42,55,70,.5); padding: 5px 0; font-size: .8em; }
+  .toast {
+    position: fixed; bottom: 18px; right: 18px; z-index: 50; max-width: 420px;
+    background: #17212d; border: 1px solid var(--border); border-left: 3px solid var(--blue);
+    color: var(--text); border-radius: 8px; padding: 11px 14px; box-shadow: var(--shadow);
+    opacity: 0; transform: translateY(8px); pointer-events: none; transition: .2s;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  .toast.error { border-left-color: var(--red); }
+  .toast.ok { border-left-color: var(--green); }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
+  @media (max-width: 1250px) {
+    .grid, .grid.panel-open { grid-template-columns: minmax(0, 1fr); }
+    .side-panel { position: fixed; right: 10px; top: 10px; bottom: 10px; width: min(430px, calc(100vw - 20px)); max-height: none; z-index: 40; box-shadow: 0 0 0 100vmax rgba(0,0,0,.45); }
+    .tier-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 760px) {
+    .app { padding: 9px; }
+    .topbar { padding: 11px; }
+    .brand h1 { font-size: 1em; }
+    .funnel-grid { grid-template-columns: 1fr; }
+    .toolbar input[type="search"] { flex-basis: 100%; }
+    .table-wrap { max-height: 58vh; }
+    .status-bar { font-size: .8em; }
+  }
 </style>
 </head>
 <body>
-<h1>🏀 NBA Quant Bot — Props en Tiempo Real</h1>
-<div class="status" id="status">Cargando...</div>
-<button class="refresh-btn" onclick="triggerRefresh()">🔄 Refrescar datos ahora</button>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon">🏀</div>
+      <div>
+        <h1>NBA Quant Bot <span class="muted">v3.2</span></h1>
+        <small>Líneas de casas CO · modelo empírico · edge con incertidumbre</small>
+      </div>
+    </div>
+    <div class="status-bar">
+      <span id="api-state"><span class="dot busy"></span>Conectando…</span>
+      <span id="last-update">Sin datos</span>
+      <div class="chips" id="book-chips"></div>
+    </div>
+    <button class="btn primary" id="refresh-btn" onclick="triggerRefresh()">
+      <span id="refresh-icon">🔄</span><span id="refresh-label">Actualizar</span>
+    </button>
+  </header>
+  <div class="refresh-progress" title="Progreso real del refresh"><div id="refresh-bar"></div></div>
 
-<div class="tier-section tier-a">
-  <div class="tier-title">🟢 TIER A — Alta Fidelidad</div>
-  <div id="tier-a"></div>
-</div>
+  <div class="app-grid grid" id="layout">
+    <main class="stack">
+      <section class="card" id="funnel-card">
+        <div class="card-head">
+          <div><h2>¿Por qué no hay picks?</h2><div class="sub">Embudo real del último refresh · sin relajar umbrales</div></div>
+          <span class="pill" id="funnel-tiers">A 0 · B 0 · C 0</span>
+        </div>
+        <div class="card-body" id="funnel-body">
+          <div class="empty">Cargando embudo…</div>
+        </div>
+      </section>
 
-<div class="tier-section tier-b">
-  <div class="tier-title">🟡 TIER B — Valor Estándar</div>
-  <div id="tier-b"></div>
-</div>
+      <section class="card">
+        <div class="card-head">
+          <div><h2>Todas las líneas</h2><div class="sub" id="rows-sub">Agrupadas por partido, jugador, mercado y línea</div></div>
+          <button class="btn" onclick="exportCsv()">⬇️ CSV</button>
+        </div>
+        <div class="toolbar">
+          <input type="search" id="q" placeholder="Buscar jugador, partido o mercado…" oninput="setFilter('q', this.value)">
+          <select id="f-market" onchange="setFilter('market', this.value)"><option value="">Mercado: todos</option></select>
+          <select id="f-book" onchange="setFilter('book', this.value)"><option value="">Casa: todas</option></select>
+          <select id="f-match" onchange="setFilter('match', this.value)"><option value="">Partido: todos</option></select>
+          <select id="f-minbooks" onchange="setFilter('minBooks', Number(this.value))">
+            <option value="0">Casas: todas</option><option value="2">≥ 2 casas</option><option value="3">≥ 3 casas</option><option value="4">≥ 4 casas</option>
+          </select>
+          <label class="check"><input type="checkbox" id="f-review" onchange="setFilter('review', this.checked)"> Solo needs_review</label>
+          <label class="check"><input type="checkbox" id="f-picked" onchange="setFilter('picked', this.checked)"> Solo con pick</label>
+          <label class="check"><input type="checkbox" id="f-fav" onchange="setFilter('fav', this.checked)"> ★ Favoritos</label>
+        </div>
+        <div class="table-wrap" id="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:28px"></th>
+                <th data-sort="match">Partido <span class="arrow"></span></th>
+                <th data-sort="player">Jugador <span class="arrow"></span></th>
+                <th data-sort="market">Mercado <span class="arrow"></span></th>
+                <th data-sort="line" class="num">Línea <span class="arrow"></span></th>
+                <th data-sort="over" class="num">Más <span class="arrow"></span></th>
+                <th data-sort="under" class="num">Menos <span class="arrow"></span></th>
+                <th data-sort="cons" class="num">Consenso sin margen <span class="arrow"></span></th>
+                <th data-sort="evOver" class="num">EV Más <span class="arrow"></span></th>
+                <th data-sort="evUnder" class="num">EV Menos <span class="arrow"></span></th>
+                <th data-sort="books" class="num">Casas <span class="arrow"></span></th>
+                <th data-sort="pick">Pick <span class="arrow"></span></th>
+              </tr>
+            </thead>
+            <tbody id="rows-body"><tr><td colspan="12" class="empty">Cargando líneas…</td></tr></tbody>
+          </table>
+        </div>
+        <div class="pager" id="pager"></div>
+      </section>
 
-<div class="tier-section tier-c">
-  <div class="tier-title">🟠 TIER C — Opcionales</div>
-  <div id="tier-c"></div>
+      <section class="card">
+        <div class="card-head">
+          <div><h2>Picks por Tier</h2><div class="sub">Stake, probabilidad, EV, proyección, L5/L10 y contexto</div></div>
+          <span class="muted small" id="picks-updated"></span>
+        </div>
+        <div class="card-body">
+          <div class="tier-grid" id="tiers"></div>
+        </div>
+      </section>
+    </main>
+
+    <aside class="card side-panel" id="detail-panel" hidden>
+      <div class="panel-head">
+        <div><h2 id="detail-title">Detalle</h2><small id="detail-sub"></small></div>
+        <button class="icon-btn" onclick="closeDetail()" aria-label="Cerrar detalle">✕</button>
+      </div>
+      <div class="panel-body" id="detail-body"></div>
+    </aside>
+  </div>
 </div>
+<div class="toast" id="toast"></div>
+<noscript><div class="banner">Este dashboard necesita JavaScript.</div></noscript>
 
 <script>
 const API = '';
-let lastUpdate = null;
+const MARKET_LABELS = {
+  player_points: 'Puntos', player_rebounds: 'Rebotes', player_assists: 'Asistencias',
+  player_threes: 'Triples', player_pra: 'PRA', player_pr: 'P+R', player_pa: 'P+A', player_ra: 'R+A'
+};
+const TIERS = [
+  { key: 'tier_a', label: '🟢 TIER A — Alta fidelidad', cls: 'tier-a' },
+  { key: 'tier_b', label: '🟡 TIER B — Valor estándar', cls: 'tier-b' },
+  { key: 'tier_c', label: '🟠 TIER C — Opcionales', cls: 'tier-c' }
+];
+const state = {
+  props: [], picks: [], summary: {}, status: {}, injuries: {}, b2b: {},
+  rows: [], filtered: [], favorites: new Set(),
+  filters: { q: '', market: '', book: '', match: '', minBooks: 0, review: false, picked: false, fav: false },
+  sort: { key: 'evOver', dir: -1 }, page: 1, pageSize: 50,
+  selectedKey: null, loading: false, refreshing: false, refreshTimer: null,
+  lastUpdated: null, bookCounts: {}, hasSnapshot: false
+};
 
-async function fetchPicks() {
-  try {
-    const res = await fetch(`${API}/api/nba/picks`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    lastUpdate = data.updated_at;
-    renderTier('tier-a', data.tier_a || []);
-    renderTier('tier-b', data.tier_b || []);
-    renderTier('tier-c', data.tier_c || []);
-    document.getElementById('status').textContent =
-      `Última actualización: ${new Date(lastUpdate).toLocaleString()} | Actualizando cada 30s`;
-  } catch (err) {
-    document.getElementById('status').textContent = `Error: ${err.message} — reintentando en 30s`;
+try {
+  const saved = JSON.parse(localStorage.getItem('nba_favorites') || '[]');
+  if (Array.isArray(saved)) state.favorites = new Set(saved);
+} catch (_) {}
+try { state.pageSize = Number(localStorage.getItem('nba_page_size')) || 50; } catch (_) {}
+
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmtOdds(v) { return (v === null || v === undefined || Number.isNaN(Number(v))) ? '—' : Number(v).toFixed(2); }
+function fmtPct(v) { return (v === null || v === undefined || Number.isNaN(Number(v))) ? '—' : `${Number(v).toFixed(1)}%`; }
+function fmtEv(v) { return (v === null || v === undefined || Number.isNaN(Number(v))) ? '—' : `${v > 0 ? '+' : ''}${Number(v).toFixed(1)}%`; }
+function evClass(v) { return (v === null || v === undefined) ? 'muted' : (v > 0 ? 'green' : 'red'); }
+function money(v) { return (v === null || v === undefined) ? '—' : `$${Math.round(Number(v)).toLocaleString('es-CO')}`; }
+function persistFavorites() { try { localStorage.setItem('nba_favorites', JSON.stringify([...state.favorites])); } catch (_) {} }
+function toast(message, type) {
+  const el = document.getElementById('toast');
+  el.textContent = message;
+  el.className = `toast show ${type || ''}`;
+  clearTimeout(el._timer);
+  el._timer = setTimeout(() => el.className = 'toast', 4200);
+}
+function tokenHeaders() {
+  const token = localStorage.getItem('nba_api_token');
+  return token ? { 'X-API-Token': token } : {};
+}
+async function fetchJson(path, opts) {
+  const response = await fetch(`${API}${path}`, { ...(opts || {}), headers: { ...(opts?.headers || {}), ...tokenHeaders() } });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`HTTP ${response.status}: ${(await response.text()).slice(0, 140)}`);
+  return response.json();
+}
+function setBusy(busy) {
+  const btn = document.getElementById('refresh-btn');
+  btn.disabled = busy;
+  document.getElementById('refresh-label').textContent = busy ? 'Actualizando…' : 'Actualizar';
+}
+function updateApiState(ok) {
+  const el = document.getElementById('api-state');
+  el.innerHTML = `<span class="dot ${ok ? '' : 'bad'}"></span>${ok ? 'API conectada' : 'API no disponible'}`;
+}
+
+async function loadAll({ silent = false } = {}) {
+  if (state.loading) return;
+  state.loading = true;
+  if (!silent) setBusy(true);
+  const results = await Promise.allSettled([
+    fetchJson('/api/nba/picks'),
+    fetchJson('/api/nba/props'),
+    fetchJson('/api/nba/injuries'),
+    fetchJson('/api/nba/b2b'),
+    fetchJson('/api/nba/refresh/status')
+  ]);
+  const [picksR, propsR, injR, b2bR, statusR] = results;
+  const picks = picksR.status === 'fulfilled' ? picksR.value : null;
+  const props = propsR.status === 'fulfilled' ? propsR.value : null;
+  state.hasSnapshot = !!(picks || props);
+  if (picksR.status === 'rejected' || propsR.status === 'rejected') {
+    updateApiState(false);
+    if (!silent) toast(`No pude leer la API: ${(picksR.reason || propsR.reason || '').message || 'error'}`, 'error');
+  } else {
+    updateApiState(true);
+  }
+  if (picks) {
+    state.picks = [...(picks.tier_a || []), ...(picks.tier_b || []), ...(picks.tier_c || [])];
+    state.summary = picks.summary || {};
+    state.lastUpdated = picks.updated_at || props?.updated_at || null;
+  } else if (picksR.status === 'fulfilled') {
+    state.picks = [];
+    state.summary = {};
+  }
+  if (props) {
+    state.props = props.props || [];
+    state.lastUpdated = state.lastUpdated || props.updated_at;
+  } else if (propsR.status === 'fulfilled') {
+    state.props = [];
+  }
+  if (injR.status === 'fulfilled' && injR.value) state.injuries = injR.value;
+  if (b2bR.status === 'fulfilled' && b2bR.value) state.b2b = b2bR.value;
+  if (statusR.status === 'fulfilled' && statusR.value) {
+    state.status = statusR.value;
+    if (statusR.value.running) startRefreshPolling();
+  }
+  buildRows();
+  renderAll();
+  state.loading = false;
+  if (!silent) setBusy(false);
+}
+
+function normPlayer(p) {
+  return String(p?.canonical_player || p?.player || '').toLowerCase().trim();
+}
+function buildRows() {
+  const map = new Map();
+  for (const p of state.props) {
+    if (!p || p.is_live) continue;
+    const line = Number(p.line);
+    if (!Number.isFinite(line)) continue;
+    const key = [p.match_key || p.match_name || '', normPlayer(p), p.market || '', line].join('§');
+    let row = map.get(key);
+    if (!row) {
+      row = {
+        key, match_key: p.match_key || '', match: p.match_name || p.match_key || '—',
+        player: p.player || '—', canonical_player: p.canonical_player || p.player || '',
+        market: p.market || '', line, entries: [], books: new Set(),
+        bestOver: null, bestUnder: null, consOver: null, consUnder: null,
+        evOver: null, evUnder: null, pickOver: null, pickUnder: null
+      };
+      map.set(key, row);
+    }
+    row.entries.push(p);
+    const book = p.bookmaker || '?';
+    row.books.add(book);
+    if (p.over_odds && (!row.bestOver || Number(p.over_odds) > row.bestOver.odds)) row.bestOver = { odds: Number(p.over_odds), book };
+    if (p.under_odds && (!row.bestUnder || Number(p.under_odds) > row.bestUnder.odds)) row.bestUnder = { odds: Number(p.under_odds), book };
+  }
+  const pickMap = new Map();
+  for (const p of state.picks) {
+    if (!p || p.kind !== 'prop') continue;
+    const side = /M[aá]s de/i.test(p.selection || '') ? 'over' : (/Menos de/i.test(p.selection || '') ? 'under' : '');
+    if (!side) continue;
+    pickMap.set(`${normPlayer(p)}§${p.market_code || ''}§${Number(p.line)}§${side}`, p);
+  }
+  const rows = [...map.values()];
+  for (const row of rows) {
+    row.bookCount = row.books.size;
+    const cons = [];
+    for (const entry of row.entries) {
+      const o = Number(entry.over_odds), u = Number(entry.under_odds);
+      if (o > 1 && u > 1) {
+        const po = 1 / o, pu = 1 / u, total = po + pu;
+        if (total > 0) cons.push({ over: po / total, under: pu / total });
+      }
+    }
+    if (cons.length) {
+      row.consOver = cons.reduce((a, x) => a + x.over, 0) / cons.length;
+      row.consUnder = cons.reduce((a, x) => a + x.under, 0) / cons.length;
+    }
+    if (row.bookCount >= 2 && row.consOver !== null && row.bestOver) row.evOver = (row.bestOver.odds * row.consOver - 1) * 100;
+    if (row.bookCount >= 2 && row.consUnder !== null && row.bestUnder) row.evUnder = (row.bestUnder.odds * row.consUnder - 1) * 100;
+    row.pickOver = pickMap.get(`${normPlayer(row)}§${row.market}§${row.line}§over`) || null;
+    row.pickUnder = pickMap.get(`${normPlayer(row)}§${row.market}§${row.line}§under`) || null;
+    row.pick = row.pickOver || row.pickUnder || null;
+  }
+  state.rows = rows;
+  applyFilters(false);
+}
+
+function renderAll() {
+  renderFilters();
+  renderStatus();
+  renderFunnel();
+  renderTiers();
+  renderTable();
+  if (state.selectedKey) {
+    const row = state.rows.find(x => x.key === state.selectedKey);
+    if (row) openDetail(state.selectedKey, true); else closeDetail();
   }
 }
 
-function renderTier(tierId, picks) {
-  const container = document.getElementById(tierId);
-  if (!picks.length) {
-    container.innerHTML = '<div class="empty">No hay selecciones activas en este nivel.</div>';
+function renderFilters() {
+  const markets = [...new Set(state.rows.map(r => r.market).filter(Boolean))].sort();
+  const books = [...new Set(state.rows.flatMap(r => [...r.books]))].sort();
+  const matches = [...new Set(state.rows.map(r => r.match).filter(Boolean))].sort();
+  fillSelect('f-market', markets, state.filters.market, m => MARKET_LABELS[m] || m);
+  fillSelect('f-book', books, state.filters.book, b => b);
+  fillSelect('f-match', matches, state.filters.match, m => m);
+  document.getElementById('q').value = state.filters.q;
+  document.getElementById('f-minbooks').value = String(state.filters.minBooks);
+  document.getElementById('f-review').checked = state.filters.review;
+  document.getElementById('f-picked').checked = state.filters.picked;
+  document.getElementById('f-fav').checked = state.filters.fav;
+}
+function fillSelect(id, values, selected, labelFn) {
+  const el = document.getElementById(id);
+  const first = el.options[0]?.textContent || 'Todos';
+  el.innerHTML = `<option value="">${esc(first)}</option>` + values.map(v => `<option value="${esc(v)}" ${v === selected ? 'selected' : ''}>${esc(labelFn(v))}</option>`).join('');
+}
+
+function setFilter(key, value) {
+  state.filters[key] = value;
+  state.page = 1;
+  applyFilters();
+  renderTable();
+}
+function applyFilters(resetPage = true) {
+  const f = state.filters;
+  const q = f.q.trim().toLowerCase();
+  state.filtered = state.rows.filter(row => {
+    if (q && !`${row.match} ${row.player} ${MARKET_LABELS[row.market] || row.market}`.toLowerCase().includes(q)) return false;
+    if (f.market && row.market !== f.market) return false;
+    if (f.book && !row.books.has(f.book)) return false;
+    if (f.match && row.match !== f.match) return false;
+    if (f.minBooks && row.bookCount < f.minBooks) return false;
+    if (f.review && !(row.pickOver?.needs_review || row.pickUnder?.needs_review)) return false;
+    if (f.picked && !row.pick) return false;
+    if (f.fav && !state.favorites.has(row.key)) return false;
+    return true;
+  });
+  state.filtered.sort((a, b) => compareRows(a, b));
+  if (resetPage) state.page = 1;
+  const pages = Math.max(1, Math.ceil(state.filtered.length / state.pageSize));
+  if (state.page > pages) state.page = pages;
+}
+function compareRows(a, b) {
+  const key = state.sort.key, dir = state.sort.dir;
+  let av, bv;
+  if (key === 'match') { av = a.match; bv = b.match; }
+  else if (key === 'player') { av = a.player; bv = b.player; }
+  else if (key === 'market') { av = a.market; bv = b.market; }
+  else if (key === 'line') { av = a.line; bv = b.line; }
+  else if (key === 'over') { av = a.bestOver?.odds; bv = b.bestOver?.odds; }
+  else if (key === 'under') { av = a.bestUnder?.odds; bv = b.bestUnder?.odds; }
+  else if (key === 'cons') { av = a.consOver; bv = b.consOver; }
+  else if (key === 'evOver') { av = a.evOver; bv = b.evOver; }
+  else if (key === 'evUnder') { av = a.evUnder; bv = b.evUnder; }
+  else if (key === 'books') { av = a.bookCount; bv = b.bookCount; }
+  else if (key === 'pick') { av = a.pick?.tier || ''; bv = b.pick?.tier || ''; }
+  else { av = a.evOver; bv = b.evOver; }
+  if (av === undefined || av === null) return 1;
+  if (bv === undefined || bv === null) return -1;
+  if (typeof av === 'string' || typeof bv === 'string') return String(av).localeCompare(String(bv)) * dir;
+  return (av - bv) * dir;
+}
+
+function renderTable() {
+  const body = document.getElementById('rows-body');
+  const wrap = document.getElementById('table-wrap');
+  const scroll = wrap.scrollTop;
+  const total = state.filtered.length;
+  const start = (state.page - 1) * state.pageSize;
+  const pageRows = state.filtered.slice(start, start + state.pageSize);
+  document.getElementById('rows-sub').textContent = `${total} líneas agrupadas · ${state.rows.length} en total · página ${state.page}`;
+  document.querySelectorAll('th[data-sort]').forEach(th => {
+    const active = th.dataset.sort === state.sort.key;
+    th.querySelector('.arrow').textContent = active ? (state.sort.dir > 0 ? '▲' : '▼') : '';
+  });
+  if (!pageRows.length) {
+    const msg = !state.props.length
+      ? (state.hasSnapshot ? 'No hay player props capturados en este snapshot. Revisa disponibilidad de Kambi y ejecuta Actualizar.' : 'Sin snapshot todavía. Ejecuta Actualizar para cargar líneas.')
+      : 'No hay líneas con esos filtros.';
+    body.innerHTML = `<tr><td colspan="12" class="empty">${msg}</td></tr>`;
+  } else {
+    body.innerHTML = pageRows.map(row => {
+      const pick = row.pick;
+      const review = pick?.needs_review;
+      const fav = state.favorites.has(row.key);
+      const pickHtml = pick
+        ? `<span class="pill ${String(pick.tier || '').toLowerCase()} ${review ? 'review' : ''}">${esc(pick.tier || '?')}${review ? ' · review' : ''}</span>`
+        : '<span class="muted small">—</span>';
+      return `<tr data-key="${esc(row.key)}" class="${row.key === state.selectedKey ? 'selected' : ''}">
+        <td><button class="star ${fav ? 'on' : ''}" data-fav="${esc(row.key)}" title="Favorito">${fav ? '★' : '☆'}</button></td>
+        <td class="match">${esc(row.match)}</td>
+        <td><span class="player">${esc(row.player)}</span></td>
+        <td>${esc(MARKET_LABELS[row.market] || row.market)}</td>
+        <td class="num mono">${esc(row.line)}</td>
+        <td class="num mono">${esc(fmtOdds(row.bestOver?.odds))}<span class="book-tag">${esc(row.bestOver?.book || '')}</span></td>
+        <td class="num mono">${esc(fmtOdds(row.bestUnder?.odds))}<span class="book-tag">${esc(row.bestUnder?.book || '')}</span></td>
+        <td class="num mono">${row.consOver === null ? '—' : `${fmtPct(row.consOver * 100)} / ${fmtPct(row.consUnder * 100)}`}</td>
+        <td class="num mono ${evClass(row.evOver)}">${esc(fmtEv(row.evOver))}</td>
+        <td class="num mono ${evClass(row.evUnder)}">${esc(fmtEv(row.evUnder))}</td>
+        <td class="num mono">${row.bookCount}</td>
+        <td>${pickHtml}</td>
+      </tr>`;
+    }).join('');
+  }
+  wrap.scrollTop = scroll;
+  renderPager(total);
+}
+function renderPager(total) {
+  const pages = Math.max(1, Math.ceil(total / state.pageSize));
+  const pager = document.getElementById('pager');
+  const buttons = [];
+  const from = Math.max(1, state.page - 2), to = Math.min(pages, state.page + 2);
+  buttons.push(`<button ${state.page <= 1 ? 'disabled' : ''} onclick="goPage(${state.page - 1})">‹ Anterior</button>`);
+  for (let p = from; p <= to; p++) buttons.push(`<button class="${p === state.page ? 'active' : ''}" onclick="goPage(${p})">${p}</button>`);
+  buttons.push(`<button ${state.page >= pages ? 'disabled' : ''} onclick="goPage(${state.page + 1})">Siguiente ›</button>`);
+  pager.innerHTML = `<span>Mostrando ${total ? (state.page - 1) * state.pageSize + 1 : 0}–${Math.min(total, state.page * state.pageSize)} de ${total}</span>
+    <span class="pages">${buttons.join('')}</span>
+    <label class="check">Filas <select onchange="setPageSize(this.value)"><option ${state.pageSize===50?'selected':''}>50</option><option ${state.pageSize===100?'selected':''}>100</option><option ${state.pageSize===200?'selected':''}>200</option></select></label>`;
+}
+function goPage(p) {
+  const pages = Math.max(1, Math.ceil(state.filtered.length / state.pageSize));
+  state.page = Math.max(1, Math.min(pages, p));
+  renderTable();
+}
+function setPageSize(v) {
+  state.pageSize = Number(v);
+  state.page = 1;
+  try { localStorage.setItem('nba_page_size', String(state.pageSize)); } catch (_) {}
+  renderTable();
+}
+
+function renderFunnel() {
+  const el = document.getElementById('funnel-body');
+  const f = state.summary?.funnel;
+  document.getElementById('funnel-tiers').textContent = `A ${state.summary?.tier_a_count || 0} · B ${state.summary?.tier_b_count || 0} · C ${state.summary?.tier_c_count || 0}`;
+  if (!f || !(f.stages || []).length) {
+    el.innerHTML = `<div class="empty">${state.hasSnapshot ? 'Este snapshot no tiene embudo. Ejecuta “Actualizar” para instrumentarlo.' : 'Sin snapshot todavía. Pulsa “Actualizar” para lanzar el primer refresh.'}</div>`;
     return;
   }
-  container.innerHTML = picks.map((p, i) => `
-    <div class="card ${p.needs_review ? 'needs-review' : ''}">
-      <div class="card-header">
-        <span class="selection">${i + 1}. ${p.selection}</span>
-        <span class="bookmaker">${p.bookmaker}</span>
-      </div>
-      <div class="stats-row">
-        <span class="stat">Cuota: ${p.odds}</span>
-        <span class="stat">Acierto: ${p.est_prob_pct}%</span>
-        <span class="stat ${p.ev_pct > 0 ? 'ev-positive' : 'ev-negative'}">EV: ${p.ev_pct > 0 ? '+' : ''}${p.ev_pct}%</span>
-        <span class="stat">Stake: $${p.payout.stake_cop.toLocaleString('es-CO')}</span>
-        ${p.kind === 'prop' ? `<span class="stat">Proy: ${p.projection}</span>` : ''}
-      </div>
-      ${p.kind === 'prop' ? `<div class="stats-row" style="margin-top:6px">
-        <span class="stat">Temp: ${p.avg_season}</span>
-        <span class="stat">L10: ${p.avg_l10}</span>
-        <span class="stat">L5: ${p.avg_l5}</span>
-      </div>` : ''}
-      <div class="stats-row" style="margin-top:6px">
-        <span class="stat">${p.b2b_summary || 'Sin B2B'}</span>
-        ${p.injuries_summary ? `<span class="stat">🏥 ${p.injuries_summary}</span>` : ''}
-      </div>
-      ${p.warnings && p.warnings.length ? `<div class="warnings">⚠️ ${p.warnings.join(' · ')}</div>` : ''}
+  const stages = f.stages.map(stage => {
+    const pct = Number(stage.pct_of_captured || 0);
+    const count = Number(stage.count || 0);
+    return `<div class="funnel-stage">
+      <div class="funnel-label"><span>${esc(stage.label)}</span><span class="mono">${count} · ${pct.toFixed(1)}%</span></div>
+      <div class="bar ${count === 0 ? 'warn' : ''}"><div style="width:${Math.max(count ? 2 : 0, Math.min(100, pct))}%"></div></div>
+    </div>`;
+  }).join('');
+  const reasons = (f.reasons || []).map(r => `<div class="reason-row"><span>${esc(r.reason)}</span><b class="mono">${r.count}</b></div>`).join('') || '<div class="muted small">Sin descartes registrados.</div>';
+  const unmatched = f.unmatched_players || [];
+  const unmatchedHtml = unmatched.length
+    ? `<div class="small muted" style="margin-top:7px">Sin match (${unmatched.length}): ${unmatched.slice(0, 8).map(x => `${esc(x.player)} (${x.count})`).join(' · ')}</div>`
+    : '';
+  let note = '';
+  const top = f.top_reason?.reason;
+  const reasonMap = Object.fromEntries((f.reasons || []).map(r => [r.reason, r.count]));
+  const finalStage = (f.stages || []).find(s => s.key === 'final') || { count: 0 };
+  const riskStage = (f.stages || []).find(s => s.key === 'risk') || { count: 0 };
+  const sigStage = (f.stages || []).find(s => s.key === 'edge_significant') || { count: 0 };
+  const tierStage = (f.stages || []).find(s => s.key === 'tier') || { count: 0 };
+  if ((f.unique_lines || 0) === 0) {
+    note = `<div class="banner" style="margin-top:10px">No se capturaron <b>player props</b> en este snapshot. No es un filtro: Kambi puede estar sirviendo solo mercados de partido en este horario (Betano/Stake no aportan props al modelo). Revisa los logs de Kambi o espera a que abran player props.</div>`;
+  } else if (finalStage.count > 0) {
+    note = `<div class="banner" style="margin-top:10px">El embudo dejó <b>${state.picks.length}</b> picks. Motivo de descarte más frecuente: <b>${esc(top || '—')}</b> (${reasonMap[top] || 0} líneas).</div>`;
+  } else if (riskStage.count === 0 && (reasonMap.kelly_below_min || reasonMap.exposure_limit)) {
+    const why = reasonMap.exposure_limit ? 'la exposición disponible' : `el mínimo operativo MIN_STAKE_COP=${state.summary?.min_stake_cop ?? '—'}`;
+    note = `<div class="banner" style="margin-top:10px">El modelo sí encontró edge y Tier, pero <b>${why}</b> dejó el stake en 0. No se fuerza la apuesta ni se relajan umbrales.</div>`;
+  } else if (top === 'no_tier') {
+    note = `<div class="banner" style="margin-top:10px">Ninguna línea alcanzó la combinación de probabilidad, cuota y EV exigida por Tier A/B/C (${reasonMap.no_tier || 0} líneas).</div>`;
+  } else if (top) {
+    note = `<div class="banner" style="margin-top:10px">Motivo principal: <b>${esc(top)}</b> (${reasonMap[top] || 0}). Revisa el detalle por etapa.</div>`;
+  }
+  if (tierStage.count > sigStage.count && finalStage.count > 0) {
+    note += `<div class="small muted" style="margin-top:7px">Tier incluye ${tierStage.count - sigStage.count} línea(s) marcadas needs_review (edge dentro del ruido); por eso la etapa Tier puede superar a Edge significativo.</div>`;
+  }
+  el.innerHTML = `<div class="funnel-grid">
+    <div>${stages}${unmatchedHtml}</div>
+    <div>
+      <div class="small muted" style="margin-bottom:6px">Motivos de descarte (primera causa)</div>
+      <div class="reason-list">${reasons}</div>
+      <div class="small muted" style="margin-top:10px">Entradas book-level: ${f.raw_entries ?? 0} · únicas: ${f.unique_lines ?? 0} · live omitidas: ${f.live_props_skipped ?? 0}</div>
+      ${note}
     </div>
-  `).join('');
+  </div>`;
+}
+
+function renderStatus() {
+  const el = document.getElementById('last-update');
+  el.textContent = state.lastUpdated ? `Actualizado: ${new Date(state.lastUpdated).toLocaleString()}` : 'Sin snapshot';
+  const counts = state.summary?.book_counts || state.summary?.funnel?.book_lines || {};
+  const chips = Object.entries(counts).filter(([, v]) => v).map(([k, v]) => `<span class="chip">${esc(k)}: ${v}</span>`);
+  document.getElementById('book-chips').innerHTML = chips.join('');
+  updateRefreshUI(state.status);
+  document.getElementById('picks-updated').textContent = state.summary?.needs_review_count ? `${state.summary.needs_review_count} needs_review` : '';
+  const btn = document.getElementById('refresh-btn');
+  btn.disabled = !!state.refreshing;
+  document.getElementById('refresh-label').textContent = state.refreshing ? 'Actualizando…' : 'Actualizar';
+  document.getElementById('refresh-icon').innerHTML = state.refreshing ? '<span class="spinner"></span>' : '🔄';
+}
+function updateRefreshUI(status) {
+  const running = !!status?.running;
+  const progress = Number(status?.progress || 0);
+  document.getElementById('refresh-bar').style.width = `${Math.max(0, Math.min(100, running ? Math.max(progress, 3) : progress))}%`;
+  const el = document.getElementById('api-state');
+  if (running) el.innerHTML = `<span class="dot busy"></span>Refresh ${progress}% · ${esc(status.stage || '')}`;
+}
+
+function renderTiers() {
+  const container = document.getElementById('tiers');
+  container.innerHTML = TIERS.map(tier => {
+    const picks = state.picks.filter(p => p.tier === tier.key.slice(-1).toUpperCase());
+    const cards = picks.length ? picks.map((p, i) => {
+      const pay = p.payout || {};
+      const warnings = (p.warnings || []).filter(Boolean);
+      return `<div class="pick-card ${p.needs_review ? 'review' : ''}" data-pick="${esc(p.match_key || '')}|${esc(p.player || '')}|${esc(p.market_code || '')}|${esc(p.line)}">
+        <div class="pick-top"><div><div class="pick-sel">${i + 1}. ${esc(p.selection || '—')}</div><div class="pick-meta">${esc(p.match_name || '')} · ${esc(p.bookmaker || '')}</div></div><span class="pill ${String(p.tier || '').toLowerCase()}">${esc(p.tier || '?')}</span></div>
+        <div class="pick-stats">
+          <span>Cuota <b>${fmtOdds(p.odds)}</b></span><span>Prob. <b>${fmtPct(p.est_prob_pct)}</b></span>
+          <span class="${evClass(p.ev_pct)}">EV ${fmtEv(p.ev_pct)}</span><span>Stake <b>${money(pay.stake_cop)}</b></span>
+          ${p.projection !== undefined ? `<span>Proy. <b>${p.projection}</b></span>` : ''}
+        </div>
+        ${p.kind === 'prop' ? `<div class="pick-stats"><span>L10 ${p.avg_l10 ?? '—'}</span><span>L5 ${p.avg_l5 ?? '—'}</span><span>SE ${fmtPct(p.edge_se_pct)}</span></div>` : ''}
+        ${p.b2b_summary ? `<div class="pick-meta">${esc(p.b2b_summary)}</div>` : ''}
+        ${warnings.length ? `<div class="warnings">⚠️ ${warnings.map(esc).join(' · ')}</div>` : ''}
+      </div>`;
+    }).join('') : '<div class="empty">Sin picks en este nivel.</div>';
+    return `<div class="tier-col ${tier.cls}"><div class="tier-title">${tier.label} <span class="muted">(${picks.length})</span></div>${cards}</div>`;
+  }).join('');
+  container.querySelectorAll('[data-pick]').forEach(card => card.addEventListener('click', () => {
+    const [matchKey, player, market, line] = card.dataset.pick.split('|');
+    const row = state.rows.find(r => r.match_key === matchKey && normPlayer(r).includes(String(player).toLowerCase()) && r.market === market && Number(r.line) === Number(line));
+    if (row) openDetail(row.key);
+  }));
+}
+
+async function openDetail(key, preserve) {
+  const row = state.rows.find(x => x.key === key);
+  if (!row) return;
+  const panel = document.getElementById('detail-panel');
+  const body = document.getElementById('detail-body');
+  const prevScroll = preserve ? body.scrollTop : 0;
+  state.selectedKey = key;
+  panel.hidden = false;
+  document.getElementById('layout').classList.add('panel-open');
+  document.getElementById('detail-title').textContent = row.player;
+  document.getElementById('detail-sub').textContent = `${row.match} · ${MARKET_LABELS[row.market] || row.market} ${row.line}`;
+  body.innerHTML = '<div class="empty">Cargando detalle…</div>';
+  document.querySelectorAll('tbody tr').forEach(tr => tr.classList.toggle('selected', tr.dataset.key === key));
+  try {
+    const params = new URLSearchParams({ match_key: row.match_key, market: row.market, line: String(row.line), player: row.canonical_player || row.player });
+    const [history, player] = await Promise.all([
+      fetchJson(`/api/nba/odds-history?${params.toString()}`).catch(() => null),
+      fetchJson(`/api/nba/player/${encodeURIComponent(row.canonical_player || row.player)}`).catch(() => null)
+    ]);
+    renderDetail(row, history, player);
+  } catch (err) {
+    body.innerHTML = `<div class="banner error">${esc(err.message)}</div>`;
+  }
+  body.scrollTop = prevScroll;
+}
+
+function renderDetail(row, history, player) {
+  const body = document.getElementById('detail-body');
+  const team = player?.team || '';
+  const inj = (state.injuries?.by_team || {})[team] || [];
+  const b2bType = (state.b2b?.team_b2b_type || {})[team] || 'none';
+  const books = row.entries.map(e => `<tr><td>${esc(e.bookmaker)}</td><td class="num">${fmtOdds(e.over_odds)}</td><td class="num">${fmtOdds(e.under_odds)}</td></tr>`).join('');
+  const hist = (history?.history || []).slice(0, 30).map(h => `<tr><td>${esc((h.captured_at || '').replace('T', ' ').slice(0, 16))}</td><td>${esc(h.bookmaker || '')}</td><td class="num">${fmtOdds(h.odds)}</td><td>${esc(h.side || '')}</td></tr>`).join('');
+  const code = row.market;
+  const logs = player?.game_logs?.[code] || [];
+  const dates = player?.game_dates || [];
+  const mins = player?.minutes_logs || [];
+  const statLabel = MARKET_LABELS[code] || code;
+  const logRows = logs.slice(-15).map((v, i, arr) => {
+    const idx = logs.length - arr.length + i;
+    return `<div class="log-row"><span>${esc(dates[idx] || '')}</span><span class="mono">${v} ${esc(statLabel)}</span><span class="muted">${mins[idx] ?? '—'} min</span></div>`;
+  }).join('');
+  const std = player?.std?.[code];
+  body.innerHTML = `
+    <div class="detail-section">
+      <h3>Resumen</h3>
+      <div class="kv">
+        <span class="k">Equipo / posición</span><span>${esc(team || '—')} · ${esc(player?.position || '—')}</span>
+        <span class="k">Temporada / L10 / L5</span><span>${player?.season?.[code] ?? '—'} / ${player?.l10?.[code] ?? '—'} / ${player?.l5?.[code] ?? '—'}</span>
+        <span class="k">Std empírica</span><span>${std ? `${std.std} (${std.source}, n=${std.n})` : '—'}</span>
+        <span class="k">B2B</span><span>${b2bType === 'none' ? 'Sin B2B' : b2bType}</span>
+        <span class="k">Consenso sin margen</span><span>${row.consOver === null ? '—' : `${fmtPct(row.consOver * 100)} Más / ${fmtPct(row.consUnder * 100)} Menos`}</span>
+        <span class="k">EV Más / Menos</span><span class="${evClass(row.evOver)}">${fmtEv(row.evOver)} / ${fmtEv(row.evUnder)}</span>
+      </div>
+    </div>
+    <div class="detail-section"><h3>Cuotas por casa (${row.bookCount})</h3>
+      <table class="mini-table"><thead><tr><th>Casa</th><th class="num">Más</th><th class="num">Menos</th></tr></thead><tbody>${books || '<tr><td colspan="3" class="muted">Sin cuotas.</td></tr>'}</tbody></table>
+    </div>
+    <div class="detail-section"><h3>Historial de odds</h3>
+      ${hist ? `<table class="mini-table"><thead><tr><th>Captura</th><th>Casa</th><th class="num">Cuota</th><th>Lado</th></tr></thead><tbody>${hist}</tbody></table>` : '<div class="muted small">Sin historial guardado todavía.</div>'}
+    </div>
+    <div class="detail-section"><h3>Últimos partidos (${statLabel})</h3>
+      ${logs.length ? `<svg class="spark" viewBox="0 0 300 70" preserveAspectRatio="none" aria-label="Tendencia">${sparkline(logs)}</svg>${logRows}` : '<div class="muted small">Sin game logs para este mercado.</div>'}
+    </div>
+    <div class="detail-section"><h3>Lesiones del equipo</h3>
+      ${inj.length ? inj.slice(0, 10).map(x => `<div class="log-row"><span>${esc(x.player)}</span><span class="pill ${x.status === 'OUT' ? 'review' : ''}">${esc(x.status)}</span><span class="muted">${esc(x.position || '')}</span></div>`).join('') : '<div class="muted small">Sin lesiones reportadas para este equipo.</div>'}
+    </div>`;
+}
+function sparkline(values) {
+  if (!values.length) return '';
+  const min = Math.min(...values), max = Math.max(...values), span = Math.max(1, max - min);
+  const pts = values.map((v, i) => `${(i / Math.max(1, values.length - 1)) * 300},${65 - ((v - min) / span) * 55}`).join(' ');
+  const dots = values.map((v, i) => `<circle cx="${(i / Math.max(1, values.length - 1)) * 300}" cy="${65 - ((v - min) / span) * 55}" r="1.7" fill="#58a6ff"/>`).join('');
+  return `<polyline points="${pts}" fill="none" stroke="#3fb950" stroke-width="2"/>${dots}`;
+}
+function closeDetail() {
+  state.selectedKey = null;
+  document.getElementById('detail-panel').hidden = true;
+  document.getElementById('layout').classList.remove('panel-open');
+  document.querySelectorAll('tbody tr').forEach(tr => tr.classList.remove('selected'));
 }
 
 async function triggerRefresh() {
-  document.getElementById('status').textContent = 'Refrescando datos...';
+  if (state.refreshing) return;
+  state.refreshing = true;
+  renderStatus();
   try {
-    await fetch(`${API}/api/nba/refresh`, { method: 'POST' });
-    setTimeout(fetchPicks, 15000);
+    const res = await fetchJson('/api/nba/refresh', { method: 'POST' });
+    if (res === null) throw new Error('404 al lanzar refresh');
+    toast('Refresh aceptado; sigo el progreso real…', 'ok');
+    startRefreshPolling();
   } catch (err) {
-    document.getElementById('status').textContent = `Error al refrescar: ${err.message}`;
+    state.refreshing = false;
+    toast(`No pude lanzar el refresh: ${err.message}`, 'error');
+    renderStatus();
   }
 }
+function startRefreshPolling() {
+  if (state.refreshTimer) return;
+  state.refreshing = true;
+  renderStatus();
+  state.refreshTimer = setInterval(async () => {
+    try {
+      const status = await fetchJson('/api/nba/refresh/status');
+      if (status) {
+        state.status = status;
+        updateRefreshUI(status);
+        if (!status.running) {
+          clearInterval(state.refreshTimer);
+          state.refreshTimer = null;
+          state.refreshing = false;
+          if (status.last_error) toast(`Refresh con error: ${status.last_error}`, 'error');
+          else toast('Refresh completado. Datos actualizados.', 'ok');
+          await loadAll({ silent: true });
+        }
+      }
+    } catch (_) {
+      // La API puede tardar; el poll sigue.
+    }
+  }, 1500);
+}
 
-fetchPicks();
-setInterval(fetchPicks, 30000);
+function exportCsv() {
+  const rows = state.filtered.length ? state.filtered : state.rows;
+  const header = ['Partido', 'Jugador', 'Mercado', 'Linea', 'Mas', 'Casa Mas', 'Menos', 'Casa Menos', 'Consenso Over %', 'Consenso Under %', 'EV Over %', 'EV Under %', 'Casas', 'Pick Tier', 'Needs Review'];
+  const lines = [header, ...rows.map(r => [
+    r.match, r.player, MARKET_LABELS[r.market] || r.market, r.line,
+    r.bestOver?.odds ?? '', r.bestOver?.book ?? '', r.bestUnder?.odds ?? '', r.bestUnder?.book ?? '',
+    r.consOver === null ? '' : (r.consOver * 100).toFixed(2), r.consUnder === null ? '' : (r.consUnder * 100).toFixed(2),
+    r.evOver === null ? '' : r.evOver.toFixed(2), r.evUnder === null ? '' : r.evUnder.toFixed(2),
+    r.bookCount, r.pick?.tier || '', r.pick?.needs_review ? 'SI' : 'NO'
+  ])];
+  const csv = lines.map(line => line.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `nba_lineas_${new Date().toISOString().slice(0, 10)}.csv`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+document.getElementById('rows-body').addEventListener('click', event => {
+  const fav = event.target.closest('[data-fav]');
+  if (fav) {
+    event.stopPropagation();
+    const key = fav.dataset.fav;
+    if (state.favorites.has(key)) state.favorites.delete(key); else state.favorites.add(key);
+    persistFavorites();
+    renderTable();
+    return;
+  }
+  const tr = event.target.closest('tr[data-key]');
+  if (tr) openDetail(tr.dataset.key);
+});
+document.querySelectorAll('th[data-sort]').forEach(th => th.addEventListener('click', () => {
+  const key = th.dataset.sort;
+  state.sort = { key, dir: state.sort.key === key ? -state.sort.dir : (['match','player','market','line'].includes(key) ? 1 : -1) };
+  applyFilters(false);
+  renderTable();
+}));
+document.addEventListener('keydown', event => { if (event.key === 'Escape') closeDetail(); });
+setInterval(() => {
+  if (!state.loading && !state.refreshing && !state.status?.running && !document.hidden) loadAll({ silent: true });
+}, 30000);
+
+loadAll();
 </script>
 </body>
 </html>

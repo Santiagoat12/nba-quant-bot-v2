@@ -1,4 +1,4 @@
-﻿# CHANGELOG v3.2 â€” Refactor completo desde v2.2
+﻿# CHANGELOG v3.2 — Refactor completo desde v2.2
 
 Fecha: 2026-12-02
 Rama base: `main` @ `cdb0d59` (v2.2)
@@ -10,7 +10,7 @@ Este changelog documenta el refactor completo solicitado. No se hizo merge a
 
 ---
 
-## Bloque A â€” Modelo estadistico y matematico
+## Bloque A — Modelo estadistico y matematico
 
 ### `models/distributions.py` (NUEVO)
 
@@ -91,7 +91,7 @@ Este changelog documenta el refactor completo solicitado. No se hizo merge a
 
 ---
 
-## Bloque B â€” Scrapers y calidad de datos
+## Bloque B — Scrapers y calidad de datos
 
 ### `utils/rate_limiter.py` (NUEVO)
 
@@ -148,7 +148,7 @@ Este changelog documenta el refactor completo solicitado. No se hizo merge a
 
 ---
 
-## Bloque C â€” Riesgo, bankroll y validacion
+## Bloque C — Riesgo, bankroll y validacion
 
 ### `storage/db.py`
 
@@ -186,7 +186,7 @@ Este changelog documenta el refactor completo solicitado. No se hizo merge a
 
 ---
 
-## Bloque D â€” Arquitectura, concurrencia y seguridad
+## Bloque D — Arquitectura, concurrencia y seguridad
 
 ### `api/server.py`
 
@@ -214,7 +214,7 @@ Este changelog documenta el refactor completo solicitado. No se hizo merge a
 
 ---
 
-## Bloque E â€” Dashboard web
+## Bloque E — Dashboard web
 
 ### `api/static/index.html` (NUEVO)
 
@@ -295,3 +295,101 @@ Verificaciones adicionales:
   opcionales (`needs_review`, `3in4`).
 - No se incluye `.env` real ni credenciales.
 
+---
+
+# Continuacion v3.2 — diagnostico, bot cliente y dashboard interactivo
+
+## Diagnostico de Tiers vacios
+
+- `models/funnel.py` (NUEVO): embudo secuencial con etapas
+  capturadas -> emparejadas -> game logs >=5 -> proyeccion -> edge >0 ->
+  edge > K*SE -> Tier -> riesgo/Kelly -> pick final.
+- Motivos de descarte y `unmatched_players` (max 50) en `summary.funnel` y
+  `summary.unmatched_players`.
+- `GET /api/nba/picks` expone el embudo sin cambiar umbrales.
+- Numeros reales de una corrida con 212 entradas book-level (BetPlay+Rushbet):
+  - 106 lineas unicas capturadas,
+  - 106 emparejadas,
+  - 106 con >=5 game logs,
+  - 106 con proyeccion,
+  - 22 con edge >0,
+  - 14 con edge > K*SE,
+  - 22 con Tier (incluye 8 needs_review),
+  - 0 riesgo/Kelly OK,
+  - 0 picks finales.
+  - Motivos: `no_tier` 84 y `kelly_below_min` 22.
+  - Con `MIN_STAKE_COP=250` aparecen 5 lineas con stake; con 100 aparecen 16.
+    No se cambio el default de 500.
+- Otra corrida real (horario sin player props) dio `unique_lines=0`: Kambi
+  devolvio detail con solo 3 mercados de partido. El dashboard ahora distingue
+  "no hay props" de "los filtros no aprueban".
+- `nba_api` sin `leaguedashplayergamelogs`: deteccion con `find_spec`, log INFO
+  y fallback limpio a `LeagueGameLog` (6880 filas en el entorno del usuario),
+  sin ERROR ruidoso.
+
+## Bot Telegram cliente de la API
+
+- `bot/telegram_bot.py` solo usa `httpx.AsyncClient`; no importa collectors.
+- Reintentos con backoff ante API caida; error claro.
+- `/props <jugador>` consulta `/api/nba/props` y agrupa lineas.
+- `/summary` consulta `/api/nba/picks` y muestra el embudo.
+- `mask_secrets` + filtro de logging: token de Telegram, API_TOKEN y ODDS_API_KEY
+  nunca se imprimen; URLs Telegram se enmascaran como `/bot****/...`.
+- Si falta `TELEGRAM_CHAT_ID`, `getUpdates` lo detecta y lo guarda en `.env`
+  (sin imprimir el token).
+- Comandos existentes conservados; se agregan `/props` y `/summary`.
+
+## Arranque unico
+
+- `python run_all.py` levanta API + bot con health check real, logs
+  `logs/api.log` y `logs/bot.log`, SIGINT/SIGTERM y URL final del dashboard.
+- `python run_all.py --api-only` levanta solo la API.
+- Si falta `TELEGRAM_BOT_TOKEN`, arranca solo la API y avisa en una linea.
+- Si el bot muere, la API sigue activa y se advierte.
+
+## Dashboard interactivo
+
+- Tabla agrupada por partido/jugador/mercado/linea con mejor cuota y casa,
+  consenso sin margen, EV vs consenso (solo 2+ casas) y numero de casas.
+- Busqueda, filtros por mercado/casa/partido/minimo de casas, needs_review,
+  solo con pick y favoritos.
+- Orden por cualquier columna, paginacion y exportacion CSV.
+- Panel lateral: cuotas por casa, historial `odds_history`, ultimos 15 game logs
+  con sparkline SVG, lesiones, B2B y std empirica.
+- Panel de embudo con barras y explicacion del motivo principal.
+- Barra de estado con ultima actualizacion, lineas por casa y progreso real del
+  refresh (`/api/nba/refresh/status`).
+- Auto-refresh cada 30 s conservando filtros, orden, pagina, scroll y panel.
+- Responsive, modo oscuro, sin build; grafico inline sin CDN.
+
+## Endpoints nuevos
+
+- `GET /api/nba/odds-history`
+- `GET /api/nba/player/{player_name}`
+- `GET /api/nba/refresh/status` ahora incluye `progress`, `stage`, `message`.
+
+## Tests
+
+```text
+72 passed
+```
+
+Nuevos: `tests/test_funnel.py`, `tests/test_bot.py`, `tests/test_run_all.py`.
+Cubren embudo, motivos, riesgo/exposicion, cliente httpx con mock, enmascarado
+de secretos, chat id, comandos `/props` y `/summary`, y `run_all --api-only`.
+
+## Verificacion manual
+
+- API real con `uvicorn` y dashboard `GET /` 200.
+- POST `/api/nba/refresh` 202; poll de progreso hasta 100.
+- Dashboard renderizado con Edge headless: 106 lineas, 4 Tier A, 2 Tier B,
+  panel de embudo, sin errores de JavaScript en consola.
+- `run_all.py --api-only` arranco en puerto libre y `/health` + `/` dieron 200.
+- `.env` no esta trackeado por git; `.gitignore` lo excluye.
+
+## Limitaciones
+
+- Kambi puede no publicar player props en ciertos horarios; con `unique_lines=0`
+  no hay picks. Se documenta y se muestra en el dashboard.
+- No se agregaron fuentes nuevas de props (Stake/Betano no las aportan al modelo).
+- Los umbrales EV/K_EDGE/Kelly/exposicion no se relajaron.

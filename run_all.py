@@ -1,11 +1,14 @@
-"""Arranque robusto de API + bot (v3.2).
+"""Arranque unico API + bot (v3.2.1).
 
-Reemplaza el ``time.sleep(2.5)`` de v2.2 por health check con reintentos,
-captura logs de subprocess y manejo de SIGTERM/SIGINT.
+- Health check real (sin sleeps fijos).
+- ``--api-only`` o ausencia de token => solo API.
+- Logs a logs/api.log y logs/bot.log.
+- SIGINT/SIGTERM limpio.
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 import signal
 import subprocess
@@ -27,19 +30,23 @@ def _handle_signal(signum, frame):
     print(f"\n[run_all] Senal {signum} recibida; deteniendo servicios...")
 
 
-def _health_url() -> str:
+def dashboard_url() -> str:
     host = "127.0.0.1" if config.API_HOST in ("0.0.0.0", "::") else config.API_HOST
-    return f"http://{host}:{config.API_PORT}/health"
+    return f"http://{host}:{config.API_PORT}"
+
+
+def health_url() -> str:
+    return f"{dashboard_url()}/health"
 
 
 def wait_for_health(timeout_seconds: int = 40) -> bool:
     deadline = time.time() + timeout_seconds
-    url = _health_url()
+    url = health_url()
     while time.time() < deadline and not _stop:
         try:
             with urllib.request.urlopen(url, timeout=2) as response:
                 if response.status == 200:
-                    print(f"[run_all] API lista en {url}")
+                    print(f"[run_all] API lista en {dashboard_url()}")
                     return True
         except (urllib.error.URLError, TimeoutError, OSError):
             pass
@@ -66,17 +73,42 @@ def _terminate(proc: Optional[subprocess.Popen], name: str) -> None:
         print(f"[run_all] error terminando {name}: {exc}")
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Arranca NBA Quant Bot (API + bot opcional)")
+    parser.add_argument(
+        "--api-only",
+        action="store_true",
+        help="Arranca solo la API; no inicia el bot de Telegram",
+    )
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
     global _stop
-    signal.signal(signal.SIGINT, _handle_signal)
-    if hasattr(signal, "SIGTERM"):
-        signal.signal(signal.SIGTERM, _handle_signal)
+    args = build_parser().parse_args(argv)
+    _stop = False
+    try:
+        signal.signal(signal.SIGINT, _handle_signal)
+        if hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, _handle_signal)
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, _handle_signal)
+    except ValueError:
+        # Tests / hilos no principales.
+        pass
 
     os.makedirs(LOGS_DIR, exist_ok=True)
     api_log = _open_log("api.log")
-    bot_log = _open_log("bot.log")
+    bot_log: Optional[TextIO] = None
 
-    print(f"[run_all] Iniciando API v{config.VERSION} en http://{config.API_HOST}:{config.API_PORT}")
+    token_present = bool(config.TELEGRAM_BOT_TOKEN)
+    bot_enabled = bool(token_present and not args.api_only)
+    if args.api_only:
+        print("[run_all] Modo --api-only: solo API.")
+    elif not token_present:
+        print("[run_all] TELEGRAM_BOT_TOKEN ausente: arranco solo la API (dashboard disponible).")
+
+    print(f"[run_all] Iniciando API v{config.VERSION} en {dashboard_url()}")
     api_proc = subprocess.Popen(
         [
             sys.executable,
@@ -101,21 +133,28 @@ def main() -> int:
         if _stop:
             return 0
 
-        print("[run_all] Iniciando Bot de Telegram...")
-        bot_proc = subprocess.Popen(
-            [sys.executable, "-m", "bot.telegram_bot"],
-            stdout=bot_log,
-            stderr=subprocess.STDOUT,
-            cwd=os.path.dirname(os.path.abspath(__file__)),
-        )
+        if bot_enabled:
+            bot_log = _open_log("bot.log")
+            print("[run_all] Iniciando Bot de Telegram (cliente de la API)...")
+            bot_proc = subprocess.Popen(
+                [sys.executable, "-m", "bot.telegram_bot"],
+                stdout=bot_log,
+                stderr=subprocess.STDOUT,
+                cwd=os.path.dirname(os.path.abspath(__file__)),
+            )
+        else:
+            print(f"[run_all] Dashboard: {dashboard_url()}")
 
         while not _stop:
             if api_proc.poll() is not None:
                 print(f"[run_all] API termino inesperadamente (exit={api_proc.returncode})")
                 return 1
-            if bot_proc.poll() is not None:
-                print(f"[run_all] Bot termino (exit={bot_proc.returncode})")
-                return bot_proc.returncode or 0
+            if bot_proc is not None and bot_proc.poll() is not None:
+                print(
+                    f"[run_all] ADVERTENCIA: el bot termino (exit={bot_proc.returncode}); "
+                    "la API sigue activa."
+                )
+                bot_proc = None
             time.sleep(1)
         return 0
     except KeyboardInterrupt:
@@ -124,8 +163,13 @@ def main() -> int:
         _terminate(bot_proc, "bot")
         _terminate(api_proc, "api")
         api_log.close()
-        bot_log.close()
-        print("[run_all] Servicios detenidos. Logs en logs/api.log y logs/bot.log")
+        if bot_log is not None:
+            bot_log.close()
+        print(f"[run_all] Servicios detenidos. Dashboard: {dashboard_url()}")
+        if bot_log is not None:
+            print("[run_all] Logs: logs/api.log y logs/bot.log")
+        else:
+            print("[run_all] Logs: logs/api.log")
 
 
 if __name__ == "__main__":

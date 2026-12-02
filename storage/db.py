@@ -797,3 +797,45 @@ class Database:
             return {"daily_stakes": float(daily or 0), "pending_cop": float(pending or 0)}
         finally:
             conn.close()
+
+    def get_odds_history(
+        self,
+        *,
+        match_key: Optional[str] = None,
+        market: Optional[str] = None,
+        line: Optional[float] = None,
+        player: Optional[str] = None,
+        limit: int = 120,
+    ) -> List[Dict[str, Any]]:
+        """Historial de cuotas para el panel de detalle del dashboard."""
+        clauses: List[str] = []
+        params: List[Any] = []
+        if match_key:
+            clauses.append("match_key = ?")
+            params.append(match_key)
+        if market:
+            clauses.append("market = ?")
+            params.append(market)
+        if line is not None:
+            clauses.append("line = ?")
+            params.append(float(line))
+        if player:
+            clauses.append("(player = ? OR selection = ?)")
+            params.extend([player, player])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT captured_at, match_key, bookmaker, market, selection, line,
+                       odds, player, side, closing_odds, closing_at
+                FROM odds_history
+                {where}
+                ORDER BY captured_at DESC, id DESC
+                LIMIT ?
+                """,
+                (*params, min(max(int(limit), 1), 500)),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()

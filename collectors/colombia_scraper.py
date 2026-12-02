@@ -197,6 +197,12 @@ def fetch_kambi_operator(book_name: str, include_props: bool = True, max_prop_ev
     if include_props and event_ids_for_props:
         event_ids_for_props.sort(key=lambda x: events_meta[x[1]]["is_live"])
         subset = event_ids_for_props[:max_prop_events]
+        logger.info(
+            "[%s] solicitando props de %s eventos (de %s)",
+            book_name,
+            len(subset),
+            len(event_ids_for_props),
+        )
 
         def _fetch_detail(ev_tuple: Tuple[int, str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
             ev_id, mkey = ev_tuple
@@ -235,6 +241,14 @@ def fetch_kambi_operator(book_name: str, include_props: bool = True, max_prop_ev
                 lm, lp = fut.result()
                 markets.extend(lm)
                 props.extend(lp)
+
+    if include_props and not props:
+        logger.error(
+            "[%s] 0 props de jugador en los eventos consultados (detail=%s). "
+            "Puede ser horario sin player props; el dashboard mostrara el embudo captured=0.",
+            book_name,
+            len(event_ids_for_props),
+        )
 
     return {
         "events": events_meta,
