@@ -1,5 +1,7 @@
 import re
 import unicodedata
+from datetime import datetime, timezone
+from typing import Optional, Tuple
 
 NBA_TEAMS = {
     "atlanta hawks": "ATL",
@@ -27,6 +29,7 @@ NBA_TEAMS = {
     "oklahoma city thunder": "OKC",
     "orlando magic": "ORL",
     "philadelphia 76ers": "PHI",
+    "philadelphia sixers": "PHI",
     "phoenix suns": "PHX",
     "portland trail blazers": "POR",
     "sacramento kings": "SAC",
@@ -77,6 +80,8 @@ ESPN_ABBR_MAP = {
     "UTAH": "UTA",
     "WSH": "WAS",
     "PHO": "PHX",
+    "BKN": "BKN",
+    "CHA": "CHA",
 }
 
 
@@ -114,17 +119,55 @@ def team_to_abbr(name: str) -> str:
     return ""
 
 
-def make_match_key(team_a: str, team_b: str) -> str:
+def normalize_date(date_str: Optional[str]) -> str:
+    """Normaliza fechas de eventos a ``YYYY-MM-DD``.
+
+    Acepta ISO-8601, ``YYYYMMDD``, epoch (s/ms) o vacio. Si no se puede
+    interpretar, usa la fecha UTC actual para que el match key nunca quede
+    sin fecha.
+    """
+    if date_str:
+        raw = str(date_str).strip()
+        if re.fullmatch(r"\d{8}", raw):
+            return f"{raw[:4]}-{raw[4:6]}-{raw[6:]}"
+        if re.match(r"^\d{10}(\d{3})?$", raw):
+            value = int(raw)
+            if value > 10_000_000_000:
+                value /= 1000.0
+            try:
+                return datetime.fromtimestamp(value, tz=timezone.utc).strftime("%Y-%m-%d")
+            except (OverflowError, OSError, ValueError):
+                pass
+        iso = raw.replace("Z", "+00:00")
+        try:
+            return datetime.fromisoformat(iso).date().isoformat()
+        except ValueError:
+            pass
+        # Formatos ESPN / Kambi con espacio.
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%m/%d/%Y"):
+            try:
+                return datetime.strptime(raw[:19], fmt).date().isoformat()
+            except ValueError:
+                continue
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def make_match_key(team_a: str, team_b: str, date_str: Optional[str] = None) -> str:
+    """Clave de partido con fecha para evitar colisiones entre jornadas.
+
+    v2.2 generaba ``ATL_vs_BOS``; un partido el 1 y otro el 15 de diciembre
+    colisionaban. v3.2 añade ``YYYY-MM-DD``.
+    """
     a = team_to_abbr(team_a) or normalize_name(team_a)
     b = team_to_abbr(team_b) or normalize_name(team_b)
     pair = sorted([a, b])
-    return f"{pair[0]}_vs_{pair[1]}"
+    return f"{pair[0]}_vs_{pair[1]}_{normalize_date(date_str)}"
 
 
-def parse_match_teams(event_name: str):
+def parse_match_teams(event_name: str) -> Tuple[str, str]:
     if not event_name:
         return "", ""
-    for sep in [" - ", " vs ", " @ ", " vs. "]:
+    for sep in [" - ", " vs ", " @ ", " vs. ", " v "]:
         if sep in event_name:
             parts = event_name.split(sep, 1)
             return parts[0].strip(), parts[1].strip()

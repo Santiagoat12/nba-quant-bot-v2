@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NBA Quant Bot — Props en Tiempo Real</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: 'Segoe UI', Arial, sans-serif; background: #0d1117; color: #c9d1d9; padding: 20px; }
+  h1 { color: #58a6ff; margin-bottom: 10px; }
+  .status { font-size: 0.9em; color: #8b949e; margin-bottom: 20px; }
+  .tier-section { margin-bottom: 30px; }
+  .tier-title { font-size: 1.2em; font-weight: bold; margin-bottom: 10px; }
+  .tier-a .tier-title { color: #3fb950; }
+  .tier-b .tier-title { color: #d29922; }
+  .tier-c .tier-title { color: #db6d28; }
+  .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 15px; margin-bottom: 10px; }
+  .card:hover { border-color: #58a6ff; }
+  .card-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  .selection { font-weight: bold; color: #e6edf3; }
+  .bookmaker { color: #8b949e; font-size: 0.9em; }
+  .stats-row { display: flex; gap: 15px; flex-wrap: wrap; font-size: 0.9em; }
+  .stat { background: #21262d; padding: 4px 8px; border-radius: 4px; }
+  .stat.ev-positive { color: #3fb950; }
+  .stat.ev-negative { color: #f85149; }
+  .warnings { margin-top: 8px; font-size: 0.85em; color: #d29922; }
+  .needs-review { border-left: 4px solid #d29922; }
+  .empty { color: #8b949e; font-style: italic; }
+  .refresh-btn { background: #238636; color: white; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer; margin-bottom: 20px; }
+</style>
+</head>
+<body>
+<h1>🏀 NBA Quant Bot — Props en Tiempo Real</h1>
+<div class="status" id="status">Cargando...</div>
+<button class="refresh-btn" onclick="triggerRefresh()">🔄 Refrescar datos ahora</button>
+
+<div class="tier-section tier-a">
+  <div class="tier-title">🟢 TIER A — Alta Fidelidad</div>
+  <div id="tier-a"></div>
+</div>
+
+<div class="tier-section tier-b">
+  <div class="tier-title">🟡 TIER B — Valor Estándar</div>
+  <div id="tier-b"></div>
+</div>
+
+<div class="tier-section tier-c">
+  <div class="tier-title">🟠 TIER C — Opcionales</div>
+  <div id="tier-c"></div>
+</div>
+
+<script>
+const API = '';
+let lastUpdate = null;
+
+async function fetchPicks() {
+  try {
+    const res = await fetch(`${API}/api/nba/picks`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    lastUpdate = data.updated_at;
+    renderTier('tier-a', data.tier_a || []);
+    renderTier('tier-b', data.tier_b || []);
+    renderTier('tier-c', data.tier_c || []);
+    document.getElementById('status').textContent =
+      `Última actualización: ${new Date(lastUpdate).toLocaleString()} | Actualizando cada 30s`;
+  } catch (err) {
+    document.getElementById('status').textContent = `Error: ${err.message} — reintentando en 30s`;
+  }
+}
+
+function renderTier(tierId, picks) {
+  const container = document.getElementById(tierId);
+  if (!picks.length) {
+    container.innerHTML = '<div class="empty">No hay selecciones activas en este nivel.</div>';
+    return;
+  }
+  container.innerHTML = picks.map((p, i) => `
+    <div class="card ${p.needs_review ? 'needs-review' : ''}">
+      <div class="card-header">
+        <span class="selection">${i + 1}. ${p.selection}</span>
+        <span class="bookmaker">${p.bookmaker}</span>
+      </div>
+      <div class="stats-row">
+        <span class="stat">Cuota: ${p.odds}</span>
+        <span class="stat">Acierto: ${p.est_prob_pct}%</span>
+        <span class="stat ${p.ev_pct > 0 ? 'ev-positive' : 'ev-negative'}">EV: ${p.ev_pct > 0 ? '+' : ''}${p.ev_pct}%</span>
+        <span class="stat">Stake: $${p.payout.stake_cop.toLocaleString('es-CO')}</span>
+        ${p.kind === 'prop' ? `<span class="stat">Proy: ${p.projection}</span>` : ''}
+      </div>
+      ${p.kind === 'prop' ? `<div class="stats-row" style="margin-top:6px">
+        <span class="stat">Temp: ${p.avg_season}</span>
+        <span class="stat">L10: ${p.avg_l10}</span>
+        <span class="stat">L5: ${p.avg_l5}</span>
+      </div>` : ''}
+      <div class="stats-row" style="margin-top:6px">
+        <span class="stat">${p.b2b_summary || 'Sin B2B'}</span>
+        ${p.injuries_summary ? `<span class="stat">🏥 ${p.injuries_summary}</span>` : ''}
+      </div>
+      ${p.warnings && p.warnings.length ? `<div class="warnings">⚠️ ${p.warnings.join(' · ')}</div>` : ''}
+    </div>
+  `).join('');
+}
+
+async function triggerRefresh() {
+  document.getElementById('status').textContent = 'Refrescando datos...';
+  try {
+    await fetch(`${API}/api/nba/refresh`, { method: 'POST' });
+    setTimeout(fetchPicks, 15000);
+  } catch (err) {
+    document.getElementById('status').textContent = `Error al refrescar: ${err.message}`;
+  }
+}
+
+fetchPicks();
+setInterval(fetchPicks, 30000);
+</script>
+</body>
+</html>

@@ -1,42 +1,123 @@
+"""Configuracion central de NBA Quant Bot Colombia.
+
+Version 3.2. Todos los valores sensibles se leen desde variables de entorno /
+``.env``. El archivo ``.env`` real NUNCA debe subirse al repositorio.
+"""
+
 import os
 from dotenv import load_dotenv
 
 load_dotenv()
 
+VERSION = "3.2.0"
+
+# ---------------------------------------------------------------------------
+# Credenciales / API
+# ---------------------------------------------------------------------------
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")
 
-INITIAL_BANKROLL_COP = float(os.getenv("INITIAL_BANKROLL_COP", "30000"))
-MAX_STAKE_PCT = float(os.getenv("MAX_STAKE_PCT", "0.04"))
-MIN_STAKE_COP = int(os.getenv("MIN_STAKE_COP", "500"))
+# Token para endpoints de escritura. Si esta vacio, solo se permiten
+# escrituras desde loopback (dashboard local). Nunca se escribe en logs.
+API_TOKEN = os.getenv("API_TOKEN", "")
+ALLOW_LOCAL_WRITES = os.getenv("ALLOW_LOCAL_WRITES", "true").lower() in {"1", "true", "yes", "on"}
 
 API_HOST = os.getenv("API_HOST", "127.0.0.1")
 API_PORT = int(os.getenv("API_PORT", "8000"))
 API_BASE_URL = os.getenv("API_BASE_URL", f"http://{API_HOST}:{API_PORT}")
 
-DB_PATH = os.getenv("DB_PATH", "data/nba_quant_v2.sqlite")
+# ---------------------------------------------------------------------------
+# Persistencia
+# ---------------------------------------------------------------------------
+DB_PATH = os.getenv("DB_PATH", "data/nba_quant_v3.sqlite")
 REFRESH_INTERVAL_MIN = int(os.getenv("REFRESH_INTERVAL_MIN", "20"))
+ENABLE_CLOSING_SCHEDULER = os.getenv("ENABLE_CLOSING_SCHEDULER", "true").lower() in {"1", "true", "yes", "on"}
+CLOSING_LOOKAHEAD_MIN = int(os.getenv("CLOSING_LOOKAHEAD_MIN", "5"))
+CLOSING_POLL_SECONDS = int(os.getenv("CLOSING_POLL_SECONDS", "45"))
 
-# Pesos del modelo hibrido (mercado + estadistica)
+# ---------------------------------------------------------------------------
+# Bankroll y riesgo (v3.2: mucho mas conservador que v2.2)
+# ---------------------------------------------------------------------------
+INITIAL_BANKROLL_COP = float(os.getenv("INITIAL_BANKROLL_COP", "30000"))
+MAX_STAKE_PCT = float(os.getenv("MAX_STAKE_PCT", "0.02"))
+MIN_STAKE_COP = int(os.getenv("MIN_STAKE_COP", "500"))
+MAX_DAILY_EXPOSURE_PCT = float(os.getenv("MAX_DAILY_EXPOSURE_PCT", "0.15"))
+MAX_PLAYER_EXPOSURE_PCT = float(os.getenv("MAX_PLAYER_EXPOSURE_PCT", "0.05"))
+MAX_MARKET_EXPOSURE_PCT = float(os.getenv("MAX_MARKET_EXPOSURE_PCT", "0.08"))
+MAX_PARLAY_ODDS = float(os.getenv("MAX_PARLAY_ODDS", "2.50"))
+PARLAY_CORRELATION_PENALTY = float(os.getenv("PARLAY_CORRELATION_PENALTY", "0.85"))
+
+# Fracciones de Kelly por Tier. v2.2 usaba 0.25/0.18/0.10.
+KELLY_FRACTIONS = {
+    "A": float(os.getenv("KELLY_A", "0.10")),
+    "B": float(os.getenv("KELLY_B", "0.06")),
+    "C": float(os.getenv("KELLY_C", "0.03")),
+}
+
+# ---------------------------------------------------------------------------
+# Modelo hibrido
+# ---------------------------------------------------------------------------
+# Pesos historicos conservados por compatibilidad. El peso estadistico real
+# se calcula por mercado + liquidez en models.hybrid_engine.
 WEIGHT_MARKET = 0.55
 WEIGHT_STATS = 0.45
 
-# Umbrales de Tiers para sencillas
-TIER_A_MIN_PROB = 0.58       # >= 58% probabilidad estimada (alta fidelidad)
+# Peso base de la estadistica en log-odds. El resto es mercado.
+MARKET_STAT_WEIGHTS = {
+    "player_points": 0.42,
+    "player_rebounds": 0.40,
+    "player_assists": 0.38,
+    "player_threes": 0.34,
+    "player_pra": 0.40,
+    "player_pr": 0.38,
+    "player_pa": 0.37,
+    "player_ra": 0.36,
+}
+# Cuantos libros mas => mercado mas eficiente => menos peso a la estadistica.
+LIQUIDITY_STAT_PENALTY = 0.04
+MIN_STAT_WEIGHT = 0.15
+MAX_STAT_WEIGHT = 0.60
+LOW_SAMPLE_MAX_STAT_WEIGHT = 0.25
+
+# Incertidumbre del edge: bootstrap de la proyeccion.
+BOOTSTRAP_SAMPLES = int(os.getenv("BOOTSTRAP_SAMPLES", "300"))
+BOOTSTRAP_SEED = int(os.getenv("BOOTSTRAP_SEED", "42"))
+K_EDGE = float(os.getenv("K_EDGE", "1.0"))
+
+# Shrinkage jerarquico de la desviacion estandar por posicion.
+STD_SHRINK_K = int(os.getenv("STD_SHRINK_K", "5"))
+MIN_GAME_LOGS = int(os.getenv("MIN_GAME_LOGS", "5"))
+GAME_LOGS_LAST_N = int(os.getenv("GAME_LOGS_LAST_N", "15"))
+MAX_INJURY_BUMP = float(os.getenv("MAX_INJURY_BUMP", "0.12"))
+
+# ---------------------------------------------------------------------------
+# Scrapers
+# ---------------------------------------------------------------------------
+SCRAPER_REQUESTS_PER_SECOND = float(os.getenv("SCRAPER_REQUESTS_PER_SECOND", "4.0"))
+SCRAPER_BURST = int(os.getenv("SCRAPER_BURST", "8"))
+SCRAPER_MAX_RETRIES = int(os.getenv("SCRAPER_MAX_RETRIES", "3"))
+SCRAPER_BACKOFF_BASE = float(os.getenv("SCRAPER_BACKOFF_BASE", "0.6"))
+SCRAPER_TIMEOUT = float(os.getenv("SCRAPER_TIMEOUT", "15"))
+KAMBI_DETAIL_WORKERS = int(os.getenv("KAMBI_DETAIL_WORKERS", "3"))
+KAMBI_FRESHNESS_SECONDS = int(os.getenv("KAMBI_FRESHNESS_SECONDS", "30"))
+BETANO_MIN_EVENTS = int(os.getenv("BETANO_MIN_EVENTS", "1"))
+DEBUG_HTML_DIR = os.getenv("DEBUG_HTML_DIR", "data/debug")
+
+# ---------------------------------------------------------------------------
+# Umbrales de Tiers para sencillas (sin cambios de v2.2)
+# ---------------------------------------------------------------------------
+TIER_A_MIN_PROB = 0.58
 TIER_A_MIN_ODDS = 1.40
 TIER_A_MAX_ODDS = 1.92
-TIER_A_MIN_EV = 0.015        # +1.5% EV minimo
+TIER_A_MIN_EV = 0.015
 
-TIER_B_MIN_PROB = 0.50       # 50% - 58% probabilidad (valor estandar)
+TIER_B_MIN_PROB = 0.50
 TIER_B_MIN_ODDS = 1.75
 TIER_B_MAX_ODDS = 2.35
-TIER_B_MIN_EV = 0.025        # +2.5% EV minimo
+TIER_B_MIN_EV = 0.025
 
-TIER_C_MIN_PROB = 0.36       # 36% - 50% (opcionales / "por si acaso")
+TIER_C_MIN_PROB = 0.36
 TIER_C_MIN_ODDS = 2.10
 TIER_C_MAX_ODDS = 3.80
-TIER_C_MIN_EV = 0.030        # +3.0% EV minimo
-
-# Tope de combinada segura (solo piernas Tier A)
-MAX_PARLAY_ODDS = 2.50
+TIER_C_MIN_EV = 0.030

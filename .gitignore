@@ -1,7 +1,14 @@
 .env
 data/
 venv/
+.venv/
 __pycache__/
 *.pyc
 *.sqlite
 *.db
+logs/
+.pytest_cache/
+test_tmp/
+pytest_tmp/
+.coverage
+htmlcov/

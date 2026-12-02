@@ -57,7 +57,7 @@ def fetch_odds_api_contrast(colombia_markets: List[Dict[str, Any]]) -> Dict[str,
         away_abbr = team_to_abbr(ev.get("away_team", ""))
         if not home_abbr or not away_abbr:
             continue
-        mkey = make_match_key(home_abbr, away_abbr)
+        mkey = make_match_key(home_abbr, away_abbr, ev.get("commence_time"))
         match_name = f"{ev.get('away_team')} @ {ev.get('home_team')}"
 
         # Recolectar cuotas sharp (Pinnacle prioritario, si no consenso US/EU)

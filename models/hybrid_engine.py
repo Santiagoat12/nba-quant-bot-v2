@@ -1,10 +1,35 @@
+"""Motor hibrido v3.2: distribuciones, shrinkage, lesiones contextuales y riesgo.
+
+Puntos centrales del refactor:
+- Probabilidad estadistica por distribucion (NB/Poisson/Normal truncada/CDF
+  empirica), no ``norm.cdf`` para todo.
+- Mezcla en log-odds con peso por mercado y liquidez.
+- Bootstrap del edge (300 muestras) y ``needs_review`` cuando el edge no
+  supera ``K_EDGE * SE(edge)``.
+- Bump de lesiones por posicion/minutos/status, no +2.5% plano.
+- Ajuste de matchup por posicion, localia y blowout risk.
+- Kelly 10%/6%/3%, sin forzar stake minimo, y combinadas con penalizacion de
+  correlacion.
+"""
+
+from __future__ import annotations
+
+import math
 from collections import Counter
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
 import numpy as np
-from scipy.stats import norm
 
 import config
-from collectors.nba_stats import LEAGUE_AVG_DEFRTG, LEAGUE_AVG_PACE, estimate_stat_std
+from collectors.nba_stats import (
+    LEAGUE_AVG_DEFRTG,
+    LEAGUE_AVG_PACE,
+    estimate_stat_std,
+    get_stat_std,
+    resolve_player_entry,
+)
+from models.distributions import over_under_probability, sample_projection
+from utils.player_aliases import canonical_player, lookup_alias
 from utils.teams import normalize_name
 
 PROP_LABELS_ES = {
@@ -16,6 +41,27 @@ PROP_LABELS_ES = {
     "player_pr": "Puntos+Rebotes",
     "player_pa": "Puntos+Asistencias",
     "player_ra": "Rebotes+Asistencias",
+}
+
+INJURY_STATUS_WEIGHTS = {
+    "OUT": 1.00,
+    "DOUBTFUL": 0.65,
+    "QUESTIONABLE": 0.35,
+    "GTD": 0.20,
+    "GAME TIME DECISION": 0.20,
+    "DAY-TO-DAY": 0.35,
+}
+
+# Sensibilidad de cada prop a pace/defensa segun posicion.
+POSITION_SENSITIVITY: Dict[str, Dict[str, float]] = {
+    "player_points": {"PG": 0.95, "SG": 1.00, "SF": 1.00, "PF": 1.05, "C": 1.10},
+    "player_rebounds": {"PG": 0.80, "SG": 0.85, "SF": 1.00, "PF": 1.15, "C": 1.30},
+    "player_assists": {"PG": 1.25, "SG": 1.05, "SF": 0.95, "PF": 0.80, "C": 0.70},
+    "player_threes": {"PG": 1.10, "SG": 1.15, "SF": 1.05, "PF": 0.90, "C": 0.70},
+    "player_pra": {"PG": 1.05, "SG": 1.00, "SF": 1.00, "PF": 1.05, "C": 1.05},
+    "player_pr": {"PG": 0.95, "SG": 0.95, "SF": 1.00, "PF": 1.08, "C": 1.15},
+    "player_pa": {"PG": 1.10, "SG": 1.05, "SF": 0.98, "PF": 0.90, "C": 0.85},
+    "player_ra": {"PG": 0.88, "SG": 0.90, "SF": 1.00, "PF": 1.12, "C": 1.22},
 }
 
 
@@ -32,18 +78,58 @@ def remove_vig_two_way(odds_a: float, odds_b: float) -> Tuple[float, float]:
     return pa / tot, pb / tot
 
 
-def kelly_stake_cop(prob: float, odds: float, bankroll_cop: float, fraction: float = 0.25) -> int:
-    b = odds - 1.0
-    if b <= 0:
+def _clip_prob(p: float) -> float:
+    return max(1e-6, min(1.0 - 1e-6, float(p)))
+
+
+def logit(p: float) -> float:
+    p = _clip_prob(p)
+    return math.log(p / (1.0 - p))
+
+
+def sigmoid(x: float) -> float:
+    if x >= 0:
+        z = math.exp(-x)
+        return 1.0 / (1.0 + z)
+    z = math.exp(x)
+    return z / (1.0 + z)
+
+
+def blend_log_odds(p_stat: float, p_market: float, w_stat: float) -> float:
+    w = max(0.0, min(1.0, float(w_stat)))
+    return sigmoid(w * logit(p_stat) + (1.0 - w) * logit(p_market))
+
+
+def kelly_stake_cop(
+    prob: float,
+    odds: float,
+    bankroll_cop: float,
+    fraction: float = 0.10,
+    max_stake_pct: Optional[float] = None,
+) -> int:
+    """Kelly fraccional. Devuelve 0 si el stake queda bajo MIN_STAKE_COP.
+
+    v2.2 forzaba ``max(MIN_STAKE_COP, ...)``; eso convertia una apuesta
+    marginal en una apuesta real. v3.2 no fuerza: si Kelly no alcanza el
+    minimo operativo, no se apuesta.
+    """
+    b = float(odds) - 1.0
+    if b <= 0 or bankroll_cop <= 0:
         return 0
-    q = 1.0 - prob
-    full_k = (b * prob - q) / b
+    p = _clip_prob(prob)
+    q = 1.0 - p
+    full_k = (b * p - q) / b
     if full_k <= 0:
         return 0
-    pct = min(full_k * fraction, config.MAX_STAKE_PCT)
-    raw = bankroll_cop * pct
-    rounded = int(round(raw / 100.0) * 100)
-    return max(config.MIN_STAKE_COP, rounded)
+    cap = config.MAX_STAKE_PCT if max_stake_pct is None else max_stake_pct
+    pct = min(full_k * max(0.0, fraction), cap)
+    raw = float(bankroll_cop) * pct
+    if raw < config.MIN_STAKE_COP:
+        return 0
+    rounded = int(math.floor(raw / 100.0) * 100)
+    if rounded < config.MIN_STAKE_COP:
+        return 0
+    return rounded
 
 
 def classify_tier(prob: float, odds: float, ev: float) -> Optional[str]:
@@ -80,18 +166,234 @@ def _payout_summary(odds: float, stake_cop: int) -> Dict[str, Any]:
     }
 
 
+def _canonical_key(name: str) -> str:
+    canon = lookup_alias(name) or canonical_player(name)
+    return normalize_name(canon)
+
+
 def _mark_multi_player_options(picks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     counts = Counter(
-        normalize_name(p.get("player", ""))
+        p.get("canonical_player") or _canonical_key(p.get("player", ""))
         for p in picks
         if p.get("kind") == "prop" and p.get("player")
     )
     for p in picks:
         if p.get("kind") == "prop" and p.get("player"):
-            p["player_options_count"] = counts[normalize_name(p["player"])]
+            key = p.get("canonical_player") or _canonical_key(p["player"])
+            p["player_options_count"] = counts[key]
         else:
             p["player_options_count"] = 1
     return picks
+
+
+def _recent_projection(entry: Dict[str, Any], stat_key: str) -> Tuple[float, Dict[str, Any]]:
+    """Combina temporada + tramo L10 sin L5 + L5, sin doble conteo.
+
+    L5 esta dentro de L10. En vez de sumar pesos independientes, separamos
+    los ultimos 10 en dos bloques disjuntos: ultimos 5 y los 5 anteriores.
+    Los pesos usan minutos jugados, no solo partidos.
+    """
+    season = float(entry.get("season", {}).get(stat_key) or 0.0)
+    l10 = float(entry.get("l10", {}).get(stat_key) or season)
+    l5 = float(entry.get("l5", {}).get(stat_key) or l10)
+    gp10 = int(entry.get("gp_l10") or 0)
+    gp5 = int(entry.get("gp_l5") or 0)
+    min_s = float(entry.get("min_season") or 0.0)
+    min_l10 = float(entry.get("min_l10") or min_s)
+    min_l5 = float(entry.get("min_l5") or min_l10)
+
+    if gp10 > 5:
+        # Bloque "5 anteriores" = (suma L10 - suma L5) / (gp10 - gp5)
+        if gp10 == 10 and gp5 == 5:
+            mid = (l10 * 10.0 - l5 * 5.0) / 5.0
+        else:
+            mid = (l10 * gp10 - l5 * gp5) / max(1, gp10 - gp5)
+    elif gp10 > 0:
+        mid = l10
+    else:
+        mid = season
+
+    season_min_ratio = min(1.25, max(0.6, min_s / max(1.0, min_l10))) if min_l10 else 1.0
+    minutes_l5_ratio = min(1.25, max(0.6, min_l5 / max(1.0, min_s))) if min_s else 1.0
+    minutes_mid_ratio = min(1.25, max(0.6, min_l10 / max(1.0, min_s))) if min_s else 1.0
+
+    w_l5 = 0.0
+    w_mid = 0.0
+    if gp5 > 0:
+        w_l5 = min(0.35, 0.35 * min(1.0, gp5 / 5.0) * minutes_l5_ratio)
+    if gp10 > 5:
+        w_mid = min(0.40, 0.40 * min(1.0, gp10 / 10.0) * minutes_mid_ratio)
+    w_season = max(0.20, 1.0 - w_l5 - w_mid)
+    total = w_season + w_mid + w_l5
+    w_season, w_mid, w_l5 = w_season / total, w_mid / total, w_l5 / total
+
+    proj = w_season * season + w_mid * mid + w_l5 * l5
+    # Ajuste suave por minutos recientes (si el rol cambio).
+    if min_s > 0 and min_l5 > 0 and gp5 >= 3:
+        proj *= max(0.88, min(1.12, 0.55 + 0.45 * (min_l5 / min_s)))
+    details = {
+        "w_season": round(w_season, 3),
+        "w_mid": round(w_mid, 3),
+        "w_l5": round(w_l5, 3),
+        "season_min_ratio": round(season_min_ratio, 3),
+    }
+    return max(0.0, proj), details
+
+
+def _injury_lookup(injuries: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    lookup: Dict[str, Dict[str, Any]] = {}
+    for key, rec in (injuries.get("by_player") or {}).items():
+        lookup[normalize_name(key)] = rec
+        lookup[_canonical_key(rec.get("player") or key)] = rec
+    return lookup
+
+
+def _status_weight(status: str) -> float:
+    return INJURY_STATUS_WEIGHTS.get((status or "").strip().upper(), 0.0)
+
+
+def compute_injury_bump(
+    player_pos: str,
+    injured_players: Sequence[Dict[str, Any]],
+    player_minutes: float,
+) -> Dict[str, Any]:
+    """Minutos/uso liberados por bajas, repartidos por posicion.
+
+    Solo cuenta OUT/DOUBTFUL/QUESTIONABLE/GTD con pesos distintos. Un base
+    no absorbe los minutos de un pívot; si no hay reemplazo natural, el
+    reparto es parcial (0.15) para no inventar usage.
+    """
+    pos = (player_pos or "SF").upper()
+    guard = {"PG", "SG"}
+    big = {"PF", "C"}
+    freed = 0.0
+    contributors: List[Dict[str, Any]] = []
+
+    for inj in injured_players or []:
+        weight = _status_weight(str(inj.get("status") or ""))
+        if weight <= 0:
+            continue
+        inj_pos = (inj.get("position") or "").upper()
+        if inj_pos == pos:
+            share = 1.0
+        elif (inj_pos in guard and pos in guard) or (inj_pos in big and pos in big):
+            share = 0.30
+        else:
+            share = 0.10
+        minutes = max(0.0, float(inj.get("minutes") or inj.get("min_season") or 0.0))
+        usage = max(0.7, min(1.3, float(inj.get("usage_rate") or 1.0)))
+        contribution = minutes * weight * share * usage
+        freed += contribution
+        if contribution > 0:
+            contributors.append(
+                {
+                    "player": inj.get("player"),
+                    "status": inj.get("status"),
+                    "position": inj_pos,
+                    "minutes": round(minutes, 1),
+                    "share": share,
+                    "weighted_minutes": round(contribution, 2),
+                }
+            )
+
+    base_minutes = max(8.0, float(player_minutes or 0.0))
+    bump = 1.0 + min(config.MAX_INJURY_BUMP, 0.45 * freed / base_minutes)
+    return {
+        "bump": round(bump, 4),
+        "freed_minutes": round(freed, 2),
+        "contributors": contributors,
+    }
+
+
+def compute_matchup_adjustment(
+    stat_key: str,
+    player_pos: str,
+    pace_opp: float,
+    def_opp: float,
+    is_home: bool,
+    spread: float = 0.0,
+) -> Dict[str, Any]:
+    """Ajuste por pace/defensa/posicion/localia/blowout.
+
+    ``def_opp`` es DEF_RATING del rival: mas alto = peor defensa = mas
+    produccion. El signo se aplica explicitamente para evitar el bug de v2.2.
+    """
+    pos = (player_pos or "SF").upper()
+    sens = POSITION_SENSITIVITY.get(stat_key, {}).get(pos, 1.0)
+    pace = float(pace_opp or LEAGUE_AVG_PACE)
+    defense = float(def_opp or LEAGUE_AVG_DEFRTG)
+
+    pace_factor = 1.0 + 0.45 * ((pace / LEAGUE_AVG_PACE) - 1.0) * sens
+    # def_opp alto => factor > 1 (mas puntos/rebotes/asistencias).
+    def_factor = 1.0 + 0.38 * ((defense / LEAGUE_AVG_DEFRTG) - 1.0) * sens
+    home_factor = 1.0 + (0.008 if is_home else -0.008) * (1.0 if stat_key != "player_rebounds" else 0.5)
+
+    # Blowout risk: si el spread es enorme, los titulares pueden descansar.
+    blowout_factor = 1.0
+    if abs(float(spread or 0.0)) > 8.0:
+        excess = abs(float(spread)) - 8.0
+        blowout_factor = 1.0 - min(0.07, 0.007 * excess)
+        if stat_key in ("player_assists", "player_threes"):
+            blowout_factor -= 0.005
+        blowout_factor = max(0.90, blowout_factor)
+
+    multiplier = pace_factor * def_factor * home_factor * blowout_factor
+    multiplier = max(0.82, min(1.20, multiplier))
+    return {
+        "multiplier": round(multiplier, 4),
+        "pace_factor": round(pace_factor, 4),
+        "def_factor": round(def_factor, 4),
+        "home_factor": round(home_factor, 4),
+        "blowout_factor": round(blowout_factor, 4),
+        "is_home": bool(is_home),
+        "spread": round(float(spread or 0.0), 2),
+        "sensitivity": sens,
+    }
+
+
+def _stat_weight(stat_key: str, n_books: int, is_low_sample: bool) -> float:
+    base = config.MARKET_STAT_WEIGHTS.get(stat_key, config.WEIGHT_STATS)
+    w = base - config.LIQUIDITY_STAT_PENALTY * max(0, min(5, int(n_books or 1)) - 1)
+    if is_low_sample:
+        w = min(w, config.LOW_SAMPLE_MAX_STAT_WEIGHT)
+    return max(config.MIN_STAT_WEIGHT, min(config.MAX_STAT_WEIGHT, w))
+
+
+def bootstrap_edge(
+    stat_key: str,
+    projection: float,
+    std: float,
+    line: float,
+    p_market: float,
+    w_stat: float,
+    odds: float,
+    n_eff: float,
+    *,
+    samples: Optional[Sequence[float]] = None,
+    n_boot: int = config.BOOTSTRAP_SAMPLES,
+    seed: int = config.BOOTSTRAP_SEED,
+) -> Dict[str, Any]:
+    """Bootstrap de la proyeccion para estimar SE(edge) y decision de revision."""
+    rng = np.random.default_rng(seed)
+    edges: List[float] = []
+    probs: List[float] = []
+    for _ in range(max(30, int(n_boot))):
+        proj_b = sample_projection(projection, std, n_eff, rng)
+        dist = over_under_probability(stat_key, proj_b, std, line, samples=samples)
+        p_final = blend_log_odds(dist["p_over"], p_market, w_stat)
+        probs.append(p_final)
+        edges.append(p_final * odds - 1.0)
+    arr = np.asarray(edges, dtype=float)
+    probs_arr = np.asarray(probs, dtype=float)
+    se = float(np.std(arr, ddof=1)) if arr.size > 1 else 0.0
+    return {
+        "edge_mean": float(np.mean(arr)) if arr.size else 0.0,
+        "edge_se": se,
+        "edge_p05": float(np.percentile(arr, 5)) if arr.size else 0.0,
+        "edge_p95": float(np.percentile(arr, 95)) if arr.size else 0.0,
+        "prob_mean": float(np.mean(probs_arr)) if probs_arr.size else 0.0,
+        "samples": int(arr.size),
+    }
 
 
 def evaluate_player_props(
@@ -99,105 +401,125 @@ def evaluate_player_props(
     player_stats: Dict[str, Dict[str, Any]],
     team_metrics: Dict[str, Dict[str, float]],
     injuries: Dict[str, Any],
-    b2b_teams: List[str],
+    b2b_info: Any,
     bankroll_cop: float,
+    player_std: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    inj_by_player = injuries.get("by_player", {})
-    inj_by_team = injuries.get("by_team", {})
-    b2b_set = set(b2b_teams or [])
+    inj_by_player = _injury_lookup(injuries or {})
+    inj_by_team = (injuries or {}).get("by_team", {})
+    if isinstance(b2b_info, dict):
+        b2b_set = set(b2b_info.get("b2b_teams", []))
+        b2b_types = b2b_info.get("team_b2b_type", {})
+    else:
+        b2b_set = set(b2b_info or [])
+        b2b_types = {}
 
     grouped: Dict[Tuple[str, str, str, float], List[Dict[str, Any]]] = {}
     for p in props:
         if p.get("is_live"):
             continue
-        key = (p["match_key"], normalize_name(p["player"]), p["market"], float(p["line"]))
-        grouped.setdefault(key, []).append(p)
+        key, _entry = resolve_player_entry(player_stats, p.get("player", ""))
+        pkey = key or _canonical_key(p.get("player", ""))
+        gkey = (p["match_key"], pkey, p["market"], float(p["line"]))
+        grouped.setdefault(gkey, []).append(p)
 
     picks: List[Dict[str, Any]] = []
 
     for (mkey, pnorm, stat_key, line), entries in grouped.items():
-        inj_info = inj_by_player.get(pnorm)
-        if inj_info and inj_info["status"].lower() in ("out", "doubtful"):
+        sample_e = entries[0]
+        pstat = player_stats.get(pnorm)
+        if not pstat or not pstat.get("season", {}).get(stat_key):
+            continue
+
+        inj_info = inj_by_player.get(pnorm) or inj_by_player.get(_canonical_key(sample_e.get("player", "")))
+        status = (inj_info or {}).get("status", "").upper()
+        if status in ("OUT", "DOUBTFUL"):
             continue
 
         novig_overs, novig_unders = [], []
         best_over = {"odds": 0.0, "book": ""}
         best_under = {"odds": 0.0, "book": ""}
-
         for e in entries:
             ov = e.get("over_odds")
             un = e.get("under_odds")
             if ov and ov > best_over["odds"]:
-                best_over = {"odds": ov, "book": e["bookmaker"]}
+                best_over = {"odds": float(ov), "book": e.get("bookmaker", "")}
             if un and un > best_under["odds"]:
-                best_under = {"odds": un, "book": e["bookmaker"]}
+                best_under = {"odds": float(un), "book": e.get("bookmaker", "")}
             if ov and un:
-                po, pu = remove_vig_two_way(ov, un)
+                po, pu = remove_vig_two_way(float(ov), float(un))
                 novig_overs.append(po)
                 novig_unders.append(pu)
-
         if not novig_overs:
             continue
 
         p_mkt_over = float(np.mean(novig_overs))
         p_mkt_under = float(np.mean(novig_unders))
+        n_books = len({e.get("bookmaker") for e in entries if e.get("bookmaker")})
 
-        pstat = player_stats.get(pnorm)
-        if not pstat or pstat.get("gp", 0) < 4:
+        proj, blend_info = _recent_projection(pstat, stat_key)
+        if proj <= 0:
             continue
 
-        s_val = pstat["season"].get(stat_key)
-        l10_val = pstat.get("l10", {}).get(stat_key, s_val)
-        l5_val = pstat.get("l5", {}).get(stat_key, l10_val)
-        if s_val is None or s_val <= 0:
-            continue
-
-        # === v2.2 SHRINKAGE BAYESIANO POR PARTIDOS JUGADOS (corrige trampa tipo Ja Morant) ===
         gp_l10 = int(pstat.get("gp_l10") or 0)
         gp_l5 = int(pstat.get("gp_l5") or 0)
-        # Escalar peso de L10 y L5 segun muestra real; el sobrante vuelve al promedio de temporada
-        w_l10 = 0.40 * min(1.0, gp_l10 / 10.0) if gp_l10 > 0 else 0.0
-        w_l5 = 0.25 * min(1.0, gp_l5 / 5.0) if gp_l5 > 0 else 0.0
-        w_season = 1.0 - w_l10 - w_l5
-
-        proj = (w_season * s_val) + (w_l10 * l10_val) + (w_l5 * l5_val)
-
-        # Deteccion de regreso reciente / muestra baja
-        is_low_sample = (gp_l5 <= 2) or (gp_l10 <= 4)
+        is_low_sample = (0 < gp_l5 <= 2) or (0 < gp_l10 <= 4) or (gp_l10 == 0 and pstat.get("gp", 0) < 8)
         warnings: List[str] = []
         if is_low_sample:
-            warnings.append(f"Regreso/muestra baja ({gp_l5}/5 juegos recientes)")
+            warnings.append(f"Regreso/muestra baja ({gp_l5}/5, {gp_l10}/10 juegos recientes)")
 
-        # Analisis de minutos (Temp / L10 / L5)
         min_s = float(pstat.get("min_season") or 0.0)
         min_l10 = float(pstat.get("min_l10") or min_s)
         min_l5 = float(pstat.get("min_l5") or min_l10)
         min_tag = ""
-        if min_s > 0 and gp_l5 >= 3:
-            if min_l5 < min_s * 0.85:
-                proj *= max(0.82, min_l5 / min_s)
-                min_tag = " 📉(bajando)"
-            elif min_l5 > min_s * 1.12:
-                min_tag = " 📈(en alza)"
+        if min_s > 0 and gp_l5 >= 3 and min_l5 < min_s * 0.85:
+            min_tag = " 📉(bajando)"
+        elif min_s > 0 and gp_l5 >= 3 and min_l5 > min_s * 1.12:
+            min_tag = " 📈(en alza)"
         min_summary = f"Min: Temp {min_s:.1f} | L10 {min_l10:.1f} ({gp_l10}j) | L5 {min_l5:.1f} ({gp_l5}j){min_tag}"
 
         player_team = pstat.get("team", "")
-        sample_e = entries[0]
-        opp_team = (
-            sample_e["away_abbr"]
-            if player_team == sample_e["home_abbr"]
-            else (sample_e["home_abbr"] if player_team == sample_e["away_abbr"] else "")
-        )
+        opp_team = ""
+        is_home = False
+        spread = 0.0
+        if player_team and player_team == sample_e.get("home_abbr"):
+            opp_team = sample_e.get("away_abbr", "")
+            is_home = True
+        elif player_team and player_team == sample_e.get("away_abbr"):
+            opp_team = sample_e.get("home_abbr", "")
+        spread = float(sample_e.get("spread") or sample_e.get("home_spread") or 0.0)
 
-        # Pace y Defensa rival
+        # Lesiones contextuales: minutos liberados repartidos por posicion.
+        player_pos = pstat.get("position") or (player_std or {}).get(pnorm, {}).get("position") or "SF"
+        injured_teammates = [
+            x
+            for x in inj_by_team.get(player_team, [])
+            if _canonical_key(x.get("player", "")) != pnorm and _status_weight(x.get("status", "")) > 0
+        ]
+        injury_bump = compute_injury_bump(player_pos, injured_teammates, min_l5 or min_s)
+        if injury_bump["bump"] != 1.0:
+            proj *= injury_bump["bump"]
+            injuries_summary = (
+                f"Bajas {player_team}: "
+                + ", ".join(
+                    f"{c['player']} ({c['status']})" for c in injury_bump["contributors"][:3]
+                )
+            )
+        else:
+            injuries_summary = f"Sin bajas relevantes en {player_team or 'equipo'}"
+
+        if status in ("QUESTIONABLE", "GTD", "GAME TIME DECISION", "DAY-TO-DAY"):
+            injuries_summary = f"⚠️ Jugador {status} · {injuries_summary}"
+            warnings.append(f"Jugador {status}")
+
+        # Matchup por posicion y prop.
+        matchup = {"multiplier": 1.0}
         rival_def_txt = ""
         if opp_team and opp_team in team_metrics:
-            opp_pace = team_metrics[opp_team]["pace"]
-            opp_def = team_metrics[opp_team]["def_rtg"]
-            pace_factor = opp_pace / LEAGUE_AVG_PACE
-            def_factor = opp_def / LEAGUE_AVG_DEFRTG
-            adj = 1.0 + 0.5 * ((pace_factor * def_factor) - 1.0)
-            proj *= adj
+            opp_pace = team_metrics[opp_team].get("pace", LEAGUE_AVG_PACE)
+            opp_def = team_metrics[opp_team].get("def_rtg", LEAGUE_AVG_DEFRTG)
+            matchup = compute_matchup_adjustment(stat_key, player_pos, opp_pace, opp_def, is_home, spread)
+            proj *= matchup["multiplier"]
             if opp_def >= LEAGUE_AVG_DEFRTG + 2.5:
                 rival_def_txt = f"Rival {opp_team} defensa floja ({opp_def:.1f})"
             elif opp_def <= LEAGUE_AVG_DEFRTG - 2.5:
@@ -205,117 +527,133 @@ def evaluate_player_props(
             else:
                 rival_def_txt = f"Rival {opp_team} defensa media ({opp_def:.1f})"
 
-        # Back-to-Back (B2B)
-        is_b2b = player_team in b2b_set
-        opp_b2b = opp_team in b2b_set
-        if is_b2b:
+        # B2B / 3-in-4.
+        self_b2b_type = b2b_types.get(player_team, "b2b" if player_team in b2b_set else "none")
+        opp_b2b_type = b2b_types.get(opp_team, "b2b" if opp_team in b2b_set else "none")
+        if self_b2b_type == "b2b":
             proj *= 0.955
             b2b_summary = f"⚠️ {player_team} en B2B"
-        elif opp_b2b:
+        elif self_b2b_type == "3in4":
+            proj *= 0.975
+            b2b_summary = f"⚠️ {player_team} en 3 de 4"
+        elif opp_b2b_type == "b2b":
             proj *= 1.025
             b2b_summary = f"✅ Descansado (Rival {opp_team} en B2B)"
         else:
             b2b_summary = "✅ Descansado (sin B2B)"
 
-        # Lesiones del equipo
-        team_outs = [
-            x["player"]
-            for x in inj_by_team.get(player_team, [])
-            if x["status"].lower() == "out" and normalize_name(x["player"]) != pnorm
-        ]
-        if team_outs:
-            bump = min(1.0 + 0.025 * len(team_outs), 1.075)
-            proj *= bump
-            injuries_summary = f"Bajas {player_team}: {', '.join(team_outs[:3])}"
-        else:
-            injuries_summary = f"Sin bajas OUT en {player_team or 'equipo'}"
+        if proj <= 0:
+            continue
 
-        if inj_info and inj_info["status"].lower() == "questionable":
-            injuries_summary = f"⚠️ Jugador QUESTIONABLE · {injuries_summary}"
-            warnings.append("Jugador Questionable")
+        std, std_source, std_n = get_stat_std(player_stats, pnorm, stat_key, player_std)
+        samples = pstat.get("game_logs", {}).get(stat_key)
+        dist = over_under_probability(stat_key, proj, std, line, samples=samples)
+        p_stat_over, p_stat_under = dist["p_over"], dist["p_under"]
 
-        std = estimate_stat_std(stat_key, proj)
-        p_stat_over = float(1.0 - norm.cdf(line, loc=proj, scale=std))
-        p_stat_under = 1.0 - p_stat_over
-
-        # Si hay muestra baja, dar mas peso al mercado (75% mercado / 25% estadistica)
-        w_mkt = 0.75 if is_low_sample else config.WEIGHT_MARKET
-        w_st = 1.0 - w_mkt
-
-        p_final_over = w_mkt * p_mkt_over + w_st * p_stat_over
-        p_final_under = w_mkt * p_mkt_under + w_st * p_stat_under
-
+        w_stat = _stat_weight(stat_key, max(1, n_books), is_low_sample)
         market_es = PROP_LABELS_ES.get(stat_key, stat_key)
+        n_eff = max(3.0, min(float(std_n or gp_l10 or 5), 30.0))
 
-        for side, p_final, p_mkt, p_st, best in [
-            ("Más de", p_final_over, p_mkt_over, p_stat_over, best_over),
-            ("Menos de", p_final_under, p_mkt_under, p_stat_under, best_under),
+        for side, p_stat, p_mkt, best in [
+            ("Más de", p_stat_over, p_mkt_over, best_over),
+            ("Menos de", p_stat_under, p_mkt_under, best_under),
         ]:
-            odds = best["odds"]
+            odds = float(best.get("odds") or 0.0)
             if odds <= 1.05:
                 continue
-            raw_ev = (p_final * odds) - 1.0
+            p_final = blend_log_odds(p_stat, p_mkt, w_stat)
+            ev = (p_final * odds) - 1.0
+            boot = bootstrap_edge(
+                stat_key,
+                proj,
+                std,
+                line,
+                p_mkt,
+                w_stat,
+                odds,
+                n_eff,
+                samples=samples,
+            )
+            se_edge = boot["edge_se"]
+            needs_review = bool(ev < config.K_EDGE * se_edge)
             pick_warnings = list(warnings)
-
-            # === v2.2 FILTRO ANTI-EXTREMOS (EV > 12% amortiguado + alerta de titularidad) ===
-            if raw_ev > 0.12:
-                # Amortiguar divergencia extrema hacia el mercado para evitar falsos positivos de rotacion
-                p_final = 0.65 * p_mkt + 0.35 * p_final
-                ev = (p_final * odds) - 1.0
+            if needs_review:
+                pick_warnings.append(
+                    f"Edge dentro del ruido (EV {ev*100:.1f}% < {config.K_EDGE:.1f}×SE {se_edge*100:.1f}%)"
+                )
+            if ev > 0.12:
                 pick_warnings.append("EV alto: confirmar titularidad/rotación antes de apostar")
-            else:
-                ev = raw_ev
 
             tier = classify_tier(p_final, odds, ev)
             if not tier:
                 continue
-
-            # Si el jugador viene regresando (muestra baja), no entra a Tier A automaticamente
             if tier == "A" and is_low_sample:
                 tier = "B"
+            if needs_review and tier == "A":
+                # No ascender a Tier A una senal que no supera el ruido.
+                tier = "B"
 
-            stake = kelly_stake_cop(
-                p_final,
-                odds,
-                bankroll_cop,
-                fraction=0.25 if tier == "A" else (0.18 if tier == "B" else 0.10),
+            fraction = config.KELLY_FRACTIONS.get(tier, 0.03)
+            stake = kelly_stake_cop(p_final, odds, bankroll_cop, fraction=fraction)
+            if stake <= 0:
+                continue
+
+            picks.append(
+                {
+                    "kind": "prop",
+                    "tier": tier,
+                    "match_key": mkey,
+                    "match_name": sample_e.get("match_name", ""),
+                    "bookmaker": best["book"],
+                    "market": market_es,
+                    "market_code": stat_key,
+                    "selection": f"{sample_e['player']} — {side} {line} {market_es}",
+                    "player": sample_e["player"],
+                    "canonical_player": canonical_player(sample_e["player"]),
+                    "player_id": pstat.get("player_id"),
+                    "team": player_team,
+                    "position": player_pos,
+                    "line": line,
+                    "odds": round(odds, 2),
+                    "implied_prob_pct": round(implied_prob(odds) * 100, 1),
+                    "market_prob_pct": round(p_mkt * 100, 1),
+                    "stats_prob_pct": round(p_stat * 100, 1),
+                    "est_prob_pct": round(p_final * 100, 1),
+                    "ev_pct": round(ev * 100, 2),
+                    "edge_pct": round(ev * 100, 2),
+                    "edge_se_pct": round(se_edge * 100, 2),
+                    "edge_p05_pct": round(boot["edge_p05"] * 100, 2),
+                    "edge_p95_pct": round(boot["edge_p95"] * 100, 2),
+                    "needs_review": needs_review,
+                    "projection": round(proj, 2),
+                    "avg_season": round(float(pstat.get("season", {}).get(stat_key, 0.0)), 2),
+                    "avg_l10": round(float(pstat.get("l10", {}).get(stat_key, 0.0)), 2),
+                    "avg_l5": round(float(pstat.get("l5", {}).get(stat_key, 0.0)), 2),
+                    "gp_l10": gp_l10,
+                    "gp_l5": gp_l5,
+                    "min_summary": min_summary,
+                    "b2b_summary": b2b_summary,
+                    "b2b_type": self_b2b_type,
+                    "injuries_summary": injuries_summary,
+                    "rival_def": rival_def_txt,
+                    "warnings": pick_warnings,
+                    "is_b2b": self_b2b_type == "b2b",
+                    "opp_b2b": opp_b2b_type == "b2b",
+                    "is_home": is_home,
+                    "opponent": opp_team,
+                    "spread": spread,
+                    "std": round(std, 2),
+                    "std_source": std_source,
+                    "std_n": std_n,
+                    "distribution": dist.get("family"),
+                    "push_prob_pct": round(float(dist.get("p_push") or 0.0) * 100, 2),
+                    "stat_weight": round(w_stat, 3),
+                    "blend": blend_info,
+                    "injury_bump_pct": round((injury_bump["bump"] - 1.0) * 100, 2),
+                    "matchup_adj_pct": round((matchup.get("multiplier", 1.0) - 1.0) * 100, 2),
+                    "payout": _payout_summary(odds, stake),
+                }
             )
-            if tier == "C":
-                stake = min(stake, config.MIN_STAKE_COP)
-
-            picks.append({
-                "kind": "prop",
-                "tier": tier,
-                "match_key": mkey,
-                "match_name": sample_e["match_name"],
-                "bookmaker": best["book"],
-                "market": market_es,
-                "market_code": stat_key,
-                "selection": f"{sample_e['player']} — {side} {line} {market_es}",
-                "player": sample_e["player"],
-                "team": player_team,
-                "line": line,
-                "odds": round(odds, 2),
-                "implied_prob_pct": round(implied_prob(odds) * 100, 1),
-                "market_prob_pct": round(p_mkt * 100, 1),
-                "stats_prob_pct": round(p_st * 100, 1),
-                "est_prob_pct": round(p_final * 100, 1),
-                "ev_pct": round(ev * 100, 2),
-                "projection": round(proj, 2),
-                "avg_season": s_val,
-                "avg_l10": l10_val,
-                "avg_l5": l5_val,
-                "gp_l10": gp_l10,
-                "gp_l5": gp_l5,
-                "min_summary": min_summary,
-                "b2b_summary": b2b_summary,
-                "injuries_summary": injuries_summary,
-                "rival_def": rival_def_txt,
-                "warnings": pick_warnings,
-                "is_b2b": is_b2b,
-                "opp_b2b": opp_b2b,
-                "payout": _payout_summary(odds, stake),
-            })
 
     return picks
 
@@ -323,12 +661,17 @@ def evaluate_player_props(
 def evaluate_game_markets(
     markets: List[Dict[str, Any]],
     team_metrics: Dict[str, Dict[str, float]],
-    b2b_teams: List[str],
+    b2b_info: Any,
     injuries: Dict[str, Any],
     bankroll_cop: float,
 ) -> List[Dict[str, Any]]:
-    b2b_set = set(b2b_teams or [])
-    inj_by_team = injuries.get("by_team", {})
+    if isinstance(b2b_info, dict):
+        b2b_set = set(b2b_info.get("b2b_teams", []))
+        b2b_types = b2b_info.get("team_b2b_type", {})
+    else:
+        b2b_set = set(b2b_info or [])
+        b2b_types = {}
+    inj_by_team = (injuries or {}).get("by_team", {})
 
     grouped: Dict[Tuple[str, str, str, Optional[float]], List[Dict[str, Any]]] = {}
     for m in markets:
@@ -338,41 +681,37 @@ def evaluate_game_markets(
         grouped.setdefault(key, []).append(m)
 
     picks: List[Dict[str, Any]] = []
-
     for (mkey, mkt, sel, line), entries in grouped.items():
-        provider_probs = [e["provider_prob"] for e in entries if e.get("provider_prob")]
+        provider_probs = [float(e["provider_prob"]) for e in entries if e.get("provider_prob")]
         if len(entries) < 2 and not provider_probs:
             continue
 
-        best_entry = max(entries, key=lambda x: x["odds"])
+        best_entry = max(entries, key=lambda x: float(x["odds"]))
         best_odds = float(best_entry["odds"])
         all_odds = [float(e["odds"]) for e in entries]
-
-        if provider_probs:
-            p_mkt = float(np.mean(provider_probs))
-        else:
-            med_odds = float(np.median(all_odds))
-            p_mkt = min(0.92, implied_prob(med_odds) * 0.96)
-
+        p_mkt = float(np.mean(provider_probs)) if provider_probs else min(0.92, implied_prob(float(np.median(all_odds))) * 0.96)
         p_adj = p_mkt
-        home_abbr = best_entry["home_abbr"]
-        away_abbr = best_entry["away_abbr"]
+        home_abbr = best_entry.get("home_abbr", "")
+        away_abbr = best_entry.get("away_abbr", "")
         b2b_summary = "✅ Sin B2B"
         injuries_summary = "Sin bajas clave reportadas"
 
         if mkt in ("moneyline", "spread") and sel in (home_abbr, away_abbr):
             opp = away_abbr if sel == home_abbr else home_abbr
-            if sel in b2b_set and opp not in b2b_set:
+            sel_type = b2b_types.get(sel, "b2b" if sel in b2b_set else "none")
+            opp_type = b2b_types.get(opp, "b2b" if opp in b2b_set else "none")
+            if sel_type == "b2b":
                 p_adj -= 0.030
                 b2b_summary = f"⚠️ {sel} en B2B"
-            elif opp in b2b_set and sel not in b2b_set:
+            elif sel_type == "3in4":
+                p_adj -= 0.015
+                b2b_summary = f"⚠️ {sel} en 3 de 4"
+            elif opp_type == "b2b":
                 p_adj += 0.025
                 b2b_summary = f"✅ {sel} descansado (Rival {opp} en B2B)"
-
-            sel_outs = [x["player"] for x in inj_by_team.get(sel, []) if x["status"].lower() == "out"]
+            sel_outs = [x["player"] for x in inj_by_team.get(sel, []) if str(x.get("status", "")).upper() == "OUT"]
             if sel_outs:
                 injuries_summary = f"Bajas {sel}: {', '.join(sel_outs[:3])}"
-
         elif mkt == "total":
             b2b_both = (home_abbr in b2b_set) + (away_abbr in b2b_set)
             if b2b_both >= 1:
@@ -387,15 +726,9 @@ def evaluate_game_markets(
         tier = classify_tier(p_final, best_odds, ev)
         if not tier:
             continue
-
-        stake = kelly_stake_cop(
-            p_final,
-            best_odds,
-            bankroll_cop,
-            fraction=0.25 if tier == "A" else (0.18 if tier == "B" else 0.10),
-        )
-        if tier == "C":
-            stake = min(stake, config.MIN_STAKE_COP)
+        stake = kelly_stake_cop(p_final, best_odds, bankroll_cop, fraction=config.KELLY_FRACTIONS.get(tier, 0.03))
+        if stake <= 0:
+            continue
 
         mkt_names = {
             "moneyline": "Ganador (ML)",
@@ -404,69 +737,95 @@ def evaluate_game_markets(
             "team_total": "Total Equipo",
         }
         mkt_label = mkt_names.get(mkt, mkt)
-        sel_text = f"{sel} {line:+.1f} ({mkt_label})" if (mkt == "spread" and line is not None) else (
-            f"{sel} {line} ({mkt_label})" if line is not None else f"{sel} ({mkt_label})"
-        )
+        if mkt == "spread" and line is not None:
+            sel_text = f"{sel} {float(line):+.1f} ({mkt_label})"
+        elif line is not None:
+            sel_text = f"{sel} {line} ({mkt_label})"
+        else:
+            sel_text = f"{sel} ({mkt_label})"
 
-        picks.append({
-            "kind": "game",
-            "tier": tier,
-            "match_key": mkey,
-            "match_name": best_entry["match_name"],
-            "bookmaker": best_entry["bookmaker"],
-            "market": mkt_label,
-            "market_code": mkt,
-            "selection": sel_text,
-            "line": line,
-            "odds": round(best_odds, 2),
-            "implied_prob_pct": round(implied_prob(best_odds) * 100, 1),
-            "market_prob_pct": round(p_mkt * 100, 1),
-            "stats_prob_pct": round(p_final * 100, 1),
-            "est_prob_pct": round(p_final * 100, 1),
-            "ev_pct": round(ev * 100, 2),
-            "books_compared": len(set(e["bookmaker"] for e in entries)),
-            "b2b_summary": b2b_summary,
-            "injuries_summary": injuries_summary,
-            "warnings": [],
-            "is_b2b": (home_abbr in b2b_set) or (away_abbr in b2b_set),
-            "payout": _payout_summary(best_odds, stake),
-        })
+        picks.append(
+            {
+                "kind": "game",
+                "tier": tier,
+                "match_key": mkey,
+                "match_name": best_entry["match_name"],
+                "bookmaker": best_entry["bookmaker"],
+                "market": mkt_label,
+                "market_code": mkt,
+                "selection": sel_text,
+                "line": line,
+                "odds": round(best_odds, 2),
+                "implied_prob_pct": round(implied_prob(best_odds) * 100, 1),
+                "market_prob_pct": round(p_mkt * 100, 1),
+                "stats_prob_pct": round(p_final * 100, 1),
+                "est_prob_pct": round(p_final * 100, 1),
+                "ev_pct": round(ev * 100, 2),
+                "needs_review": False,
+                "books_compared": len({e["bookmaker"] for e in entries}),
+                "b2b_summary": b2b_summary,
+                "injuries_summary": injuries_summary,
+                "warnings": [],
+                "is_b2b": (home_abbr in b2b_set) or (away_abbr in b2b_set),
+                "payout": _payout_summary(best_odds, stake),
+            }
+        )
 
     return picks
 
 
+def _pick_player_key(pick: Dict[str, Any]) -> str:
+    if pick.get("canonical_player"):
+        return normalize_name(pick["canonical_player"])
+    return _canonical_key(pick.get("player", ""))
+
+
 def build_safe_parlays(tier_a_picks: List[Dict[str, Any]], bankroll_cop: float) -> List[Dict[str, Any]]:
+    """Combinadas solo Tier A, mismo libro, sin jugador repetido.
+
+    v2.2 asumia independencia total. v3.2 aplica un castigo de correlacion a
+    la probabilidad conjunta y bloquea el mismo jugador en ambas piernas.
+    """
     parlays: List[Dict[str, Any]] = []
     by_book: Dict[str, List[Dict[str, Any]]] = {}
     for p in tier_a_picks:
         by_book.setdefault(p["bookmaker"], []).append(p)
 
     for book, plist in by_book.items():
-        plist = sorted(plist, key=lambda x: (-x["est_prob_pct"], -x["ev_pct"]))[:10]
+        plist = sorted(plist, key=lambda x: (-x["est_prob_pct"], -x["ev_pct"]))[:12]
         for i in range(len(plist)):
             for j in range(i + 1, len(plist)):
                 a, b = plist[i], plist[j]
                 if a["match_key"] == b["match_key"]:
                     continue
-                comb_odds = round(a["odds"] * b["odds"], 2)
+                if _pick_player_key(a) == _pick_player_key(b) and a.get("kind") == "prop" and b.get("kind") == "prop":
+                    continue
+                comb_odds = round(float(a["odds"]) * float(b["odds"]), 2)
                 if comb_odds > config.MAX_PARLAY_ODDS:
                     continue
-                comb_prob = (a["est_prob_pct"] / 100.0) * (b["est_prob_pct"] / 100.0)
+                raw_prob = (a["est_prob_pct"] / 100.0) * (b["est_prob_pct"] / 100.0)
+                comb_prob = raw_prob * config.PARLAY_CORRELATION_PENALTY
                 comb_ev = (comb_prob * comb_odds) - 1.0
                 if comb_ev <= 0:
                     continue
-                stake = min(config.MIN_STAKE_COP * 2, kelly_stake_cop(comb_prob, comb_odds, bankroll_cop, fraction=0.12))
-                parlays.append({
-                    "bookmaker": book,
-                    "odds": comb_odds,
-                    "est_prob_pct": round(comb_prob * 100, 1),
-                    "ev_pct": round(comb_ev * 100, 2),
-                    "legs": [
-                        {"match": a["match_name"], "market": a["market"], "selection": a["selection"], "odds": a["odds"]},
-                        {"match": b["match_name"], "market": b["market"], "selection": b["selection"], "odds": b["odds"]},
-                    ],
-                    "payout": _payout_summary(comb_odds, stake),
-                })
+                stake = kelly_stake_cop(comb_prob, comb_odds, bankroll_cop, fraction=0.03)
+                if stake <= 0:
+                    continue
+                parlays.append(
+                    {
+                        "bookmaker": book,
+                        "odds": comb_odds,
+                        "est_prob_pct": round(comb_prob * 100, 1),
+                        "raw_independent_prob_pct": round(raw_prob * 100, 1),
+                        "correlation_penalty": config.PARLAY_CORRELATION_PENALTY,
+                        "ev_pct": round(comb_ev * 100, 2),
+                        "legs": [
+                            {"match": a["match_name"], "market": a["market"], "selection": a["selection"], "odds": a["odds"]},
+                            {"match": b["match_name"], "market": b["market"], "selection": b["selection"], "odds": b["odds"]},
+                        ],
+                        "payout": _payout_summary(comb_odds, stake),
+                    }
+                )
 
     parlays.sort(key=lambda x: (-x["est_prob_pct"], -x["ev_pct"]))
     return parlays[:3]
@@ -479,27 +838,27 @@ def run_full_analysis(
     injuries: Dict[str, Any],
     b2b_info: Dict[str, Any],
     bankroll_cop: float,
+    player_std: Optional[Dict[str, Dict[str, Any]]] = None,
+    risk_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    b2b_teams = b2b_info.get("b2b_teams", [])
-
     prop_picks = evaluate_player_props(
         colombia_data.get("props", []),
         player_stats,
         team_metrics,
         injuries,
-        b2b_teams,
+        b2b_info,
         bankroll_cop,
+        player_std=player_std,
     )
     game_picks = evaluate_game_markets(
         colombia_data.get("markets", []),
         team_metrics,
-        b2b_teams,
+        b2b_info,
         injuries,
         bankroll_cop,
     )
 
     all_picks = prop_picks + game_picks
-
     tier_a = _mark_multi_player_options(
         sorted([p for p in all_picks if p["tier"] == "A"], key=lambda x: (-x["est_prob_pct"], -x["ev_pct"]))[:12]
     )
@@ -509,19 +868,21 @@ def run_full_analysis(
     tier_c = _mark_multi_player_options(
         sorted([p for p in all_picks if p["tier"] == "C"], key=lambda x: (-x["ev_pct"], -x["odds"]))[:8]
     )
-
     parlays = build_safe_parlays(tier_a, bankroll_cop)
 
     return {
         "summary": {
+            "version": config.VERSION,
             "events_count": len(colombia_data.get("events", {})),
             "book_counts": colombia_data.get("book_counts", {}),
-            "b2b_teams": b2b_teams,
+            "b2b_teams": b2b_info.get("b2b_teams", []) if isinstance(b2b_info, dict) else list(b2b_info or []),
             "tier_a_count": len(tier_a),
             "tier_b_count": len(tier_b),
             "tier_c_count": len(tier_c),
             "parlays_count": len(parlays),
             "bankroll_cop": bankroll_cop,
+            "needs_review_count": sum(1 for p in all_picks if p.get("needs_review")),
+            "risk_context": risk_context or {},
         },
         "tier_a": tier_a,
         "tier_b": tier_b,
